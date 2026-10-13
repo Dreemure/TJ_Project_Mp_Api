@@ -71,6 +71,56 @@ export function getRedis(): Redis {
 }
 
 /**
+ * 启动时把 Redis 版本打进日志，并在低于"我们实际用到的能力"时明确告警。
+ *
+ * <h3>为什么值得单独做这件事</h3>
+ * 这个服务曾经**隐式要求 Redis ≥ 4.0**：轮换链元数据用的是
+ * `hset(key, {5 个字段})`，ioredis 会把它发成多字段 `HSET`，
+ * 而多字段 `HSET` 是 4.0 才有的语法。在一台 3.x 的 Redis 上，表现是：
+ *
+ *   · `POST /api/auth/refresh` **恒 503**（Lua 里那句多字段 HSET 直接报参数错误）；
+ *   · 而登录那条路径会**降级成"登录成功但 refreshToken: null"**，**一个字都不报**。
+ *
+ * 也就是说，"刷新能力永久消失"这件事在日志里几乎看不出来 —— 因为最该报错的那条
+ * 路径被设计成"降级、照常登录"。这种坑光靠读代码很难发现，所以：
+ *
+ *   1. 语法层面已经改用 `HMSET` / 单字段 `HSET`，**最低要求降到 3.0**（见 token.service.ts）；
+ *   2. 这里再把版本显式打出来 —— 下次真出问题时，第一眼就能看到"哦，是 3.x"。
+ *
+ * 版本解析失败**不影响启动**（INFO 的输出格式在不同分支/兼容实现上不完全一样，
+ * 不能因为解析不了就拒绝服务）。
+ */
+const MIN_REDIS_MAJOR = 3;
+
+async function logServerVersion(redis: Redis): Promise<void> {
+  let raw: string;
+  try {
+    raw = await redis.info('server');
+  } catch (e) {
+    logger.debug('读取 Redis 版本失败（不影响使用）', { err: (e as Error).message });
+    return;
+  }
+  const m = /redis_version:([0-9]+)\.([0-9]+)\.([0-9]+)/.exec(raw);
+  if (!m) {
+    logger.debug('无法从 INFO 解析 Redis 版本（不影响使用）');
+    return;
+  }
+  const major = Number(m[1]);
+  const version = `${m[1]}.${m[2]}.${m[3]}`;
+
+  if (major < MIN_REDIS_MAJOR) {
+    // 明确到"会坏哪一块"，否则运维看到版本号也不知道该不该管
+    logger.warn('Redis 版本过低，部分会话功能可能不可用', {
+      version,
+      required: `>= ${MIN_REDIS_MAJOR}.0`,
+      impact: 'refresh 轮换与登出吊销依赖 Redis 哈希与 Lua 脚本',
+    });
+    return;
+  }
+  logger.info('Redis 版本', { version });
+}
+
+/**
  * 主动建立连接（可选）。启动时调用一次，让日志里能立刻看到
  * "Redis 连上了/连不上"，而不是等第一个请求才暴露。
  * 失败**不抛**：Redis 不可用不应阻止服务启动。
@@ -80,6 +130,7 @@ export async function initRedis(): Promise<boolean> {
   try {
     if (redis.status === 'wait') await redis.connect();
     await redis.ping();
+    await logServerVersion(redis);
     return true;
   } catch (e) {
     logger.warn('Redis 当前不可用，相关功能将降级', {

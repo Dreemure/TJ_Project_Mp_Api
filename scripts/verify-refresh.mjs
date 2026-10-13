@@ -3,7 +3,12 @@
  *
  * 用法：
  *   # 1) 用**固定的假微信地址**（端口 18081）启动服务，并把访问令牌 TTL 调到很小
- *   $env:JWT_EXPIRE_SECONDS='3'
+ *   #
+ *   #     ⚠️ 这里**不能**写 3：`config/env.ts` 的 assertRequiredConfig 规定了
+ *   #     `JWT_EXPIRE_SECONDS >= 60`（过短的访问令牌会让每个请求都在刷新、
+ *   #     客户端来不及用就过期）。传小于 60 服务会**拒绝启动**。
+ *   #     用 60 —— 这是下限，代价是第 2 节要真等约一分钟。
+ *   $env:JWT_EXPIRE_SECONDS='60'
  *   $env:WX_MINIAPP_APPID='wx-mock-appid'; $env:WX_MINIAPP_SECRET='mock-secret'
  *   $env:WX_CODE2SESSION_URL='http://127.0.0.1:18081/jscode2session'
  *   node dist/index.js
@@ -94,9 +99,9 @@ async function main() {
       }
       if (accessTtl > 300) {
         check(
-          '服务端访问令牌 TTL 必须 <= 300 秒才能实测"过期后用 refresh 换新 token"',
+          '服务端访问令牌 TTL 必须 <= 300 秒才能实测"过期后用 refresh 换新 token"（下限 60）',
           false,
-          `当前 ${accessTtl} 秒。请用 JWT_EXPIRE_SECONDS=3 重启服务后重跑（脚本不会替你等 7 天）`
+          `当前 ${accessTtl} 秒。请用 JWT_EXPIRE_SECONDS=60 重启服务后重跑（脚本不会替你等 7 天）`
         );
         return;
       }

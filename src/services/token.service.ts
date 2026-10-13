@@ -118,7 +118,17 @@ export async function issueRefreshChain(input: IssueRefreshChainInput): Promise<
 
   await redis
     .multi()
-    .hset(chainKey(material.chainId), {
+    // ⚠️ 用 HMSET 而不是 `hset(key, {多字段})`。
+    //
+    // ioredis 的 `hset(key, obj)` 会发出**多字段 HSET**（`HSET k f v f2 v2`），
+    // 而多字段 HSET 是 **Redis 4.0** 才有的语法 —— 在 3.x 上直接报
+    // `ERR wrong number of arguments for 'hset'`，于是 refresh 全链路恒 503，
+    // 而登录那条路径会降级成"登录成功但没有 refreshToken"（不报错！）。
+    // 本机默认的 Redis 恰好就是 3.0.504，所以这不是理论问题。
+    //
+    // HMSET 在 3.x 与 4+ 上都可用（4.0 起它只是 HSET 的别名，未移除），
+    // 用它就等于把这个版本要求彻底消掉，不需要在启动时再做版本探测。
+    .hmset(chainKey(material.chainId), {
       accountId: input.accountId,
       uid: input.userId,
       currentHash: material.hash,
@@ -158,7 +168,8 @@ local meta = {}
 for i = 1, #raw, 2 do meta[raw[i]] = raw[i + 1] end
 
 if meta['currentHash'] == ARGV[1] then
-  redis.call('HSET', KEYS[1], 'currentHash', ARGV[2], 'currentJti', ARGV[3])
+  redis.call('HSET', KEYS[1], 'currentHash', ARGV[2])
+  redis.call('HSET', KEYS[1], 'currentJti', ARGV[3])
   redis.call('EXPIRE', KEYS[1], ARGV[4])
   redis.call('SET', KEYS[2], '1', 'EX', ARGV[4])
   return {1, meta['accountId']}
@@ -178,6 +189,39 @@ export type RotateOutcome =
   | { status: 'replay'; accountId: string; revokedJti: string | null }
   /** token 不存在/已过期/伪造（**不区分**，不给攻击者探测反馈） */
   | { status: 'invalid' };
+
+/**
+ * **只读**窥探：这条链属于哪个账号。不改任何状态。
+ *
+ * <h3>为什么需要它（一个真实的安全 bug）</h3>
+ * 原来的顺序是「先轮换，再查账号是否还被允许」。看着没问题，实际很糟：
+ * 账号被禁用 / 被删 / 数据库抖一下时，**轮换已经发生了**（旧 hash 已被消费、
+ * `rtu` 已用标记已写下），然后才抛 403。用户重试同一个 refresh token 时，
+ * 它已经被标记为"用过"→ 命中**重放检测** → 整条链被吊销 + 记一条
+ * "账号可能已被入侵"的 warn 告警。
+ *
+ * 两个后果都很严重：
+ *   1. 用户"莫名其妙被强制下线"，而原因（账号被禁用）从头到尾没告诉他；
+ *   2. 每次都产生一条**假的**泄露告警 —— 而重放告警是这套方案里
+ *      **唯一**的安全信号，被假信号淹没就等于没有。
+ *
+ * 所以调用方要先用它拿到 accountId、**把账号检查做完**，确认没问题再去轮换。
+ *
+ * <p>注意它只做一次 `HGET`：链不存在/已过期时返回 null，调用方按
+ * "凭证无效"处理即可 —— 与轮换脚本返回的 `invalid` 语义完全一致，
+ * 不额外泄露"这个 chainId 存不存在"。</p>
+ */
+export async function peekChainAccountId(chainId: string): Promise<string | null> {
+  if (!isRedisReady()) {
+    // 与轮换保持一致：这里也不 fail-open —— 拿不到账号身份就不该往下走
+    throw AppError.dependency('会话存储暂时不可用，无法完成登录续期，请稍后重试');
+  }
+  const accountId = await tryRedis<string | null>(
+    async (redis) => redis.hget(chainKey(chainId), 'accountId'),
+    null
+  );
+  return typeof accountId === 'string' && accountId !== '' ? accountId : null;
+}
 
 /**
  * 用 refresh token 换一对新 token（轮换）。

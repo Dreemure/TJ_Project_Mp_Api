@@ -32,9 +32,11 @@ import { logger } from '../utils/logger.js';
 import { nextId } from '../utils/snowflake.js';
 import { toId, toIdOrNull, toNumber, toStr } from '../utils/cast.js';
 import { exchangeCode, exchangePhoneNumber } from './wechat.service.js';
+import { maskPhone, maskSecret } from '../utils/redact.js';
 import {
   issueRefreshChain,
   parseRefreshToken,
+  peekChainAccountId,
   revokeAllRefreshChains,
   revokeRefreshChain,
   rotateRefreshToken,
@@ -201,7 +203,12 @@ async function createAccount(input: CreateAccountInput): Promise<MpAccountRow> {
     const message = e instanceof Error ? e.message : String(e);
     if (!/ER_DUP_ENTRY|Duplicate entry/i.test(message)) throw e;
     // 竞态：别人已经建好了。回查一次即可（这正是唯一键存在的意义）
-    logger.info('账号已存在（并发创建），回查复用', { openid: input.openid ?? null, cellPhone: input.cellPhone ?? null });
+    // openid 与手机号都是个人信息，日志里只留可对账的首尾（routes/auth.ts 的注释
+  // 本来就写着"不打 code / openid"，这里把它变成真的）
+  logger.info('账号已存在（并发创建），回查复用', {
+    openid: maskSecret(input.openid),
+    cellPhone: maskPhone(input.cellPhone),
+  });
     const existing = input.openid
       ? await findAccountByOpenid(input.openid)
       : input.cellPhone
@@ -237,7 +244,10 @@ async function touchLogin(account: MpAccountRow, patch: { cellPhone?: string; na
         }
       }
     } else {
-      logger.warn('手机号已绑定到其它小程序账号，跳过绑定', { accountId, cellPhone: patch.cellPhone });
+      logger.warn('手机号已绑定到其它小程序账号，跳过绑定', {
+    accountId,
+    cellPhone: maskPhone(patch.cellPhone),
+  });
     }
   }
   if (patch.name && toStr(account.name) === null) {
@@ -327,6 +337,32 @@ export async function refreshSession(refreshToken: unknown): Promise<RefreshResu
 
   // 预生成 jti：它要在轮换脚本里被原子地写进链元数据（见 buildLoginResult 的说明）
   const newAccessJti = newJti();
+
+  /**
+   * ⚠️ **账号检查必须在轮换之前做** —— 这个顺序是修出来的，写反了极难排查。
+   *
+   * 原来把检查放在轮换**之后**，后果有两层：
+   *   1. 账号被禁用 / 被删 / 数据库抖一下时，`rotateRefreshToken` **已经跑完了**
+   *      （旧 hash 已消费、`rtu` 用标记已写下），然后才抛 403；
+   *      用户拿同一个 token 重试 → 命中**重放检测** → 整条链被吊销。
+   *      用户看到的是"莫名其妙被强制下线"，而真正的原因（账号被禁用）从没告诉他。
+   *   2. 每次都留下一条**假的**"账号可能已被入侵"告警 —— 而重放告警是这套方案里
+   *      **唯一**的安全信号，被假信号淹没就等于没有。
+   *
+   * 所以先只读地探出 accountId、把账号检查做完，确认没问题再动状态。
+   * `peekChainAccountId` 返回 null（链不存在/已过期）与轮换脚本的 `invalid`
+   * 语义完全一致，不会多泄露"这个 chainId 存不存在"。
+   */
+  const chainAccountId = await peekChainAccountId(material.chainId);
+  if (!chainAccountId) {
+    logger.info('refresh token 无效或已过期（链不存在）', { chainId: material.chainId });
+    throw AppError.unauthorized('登录已失效，请重新登录');
+  }
+  /** 账号不存在 → 401（unauthorized）；账号被禁用 → 403（forbidden）。
+   *  两者语义不同、前端按 code 分支处理，所以不能合并。
+   *  这一步在轮换之前，失败时**不会**消费掉用户的 refresh token。 */
+  const account = await getAccount(chainAccountId);
+
   const { outcome, next } = await rotateRefreshToken(material, newAccessJti);
 
   if (outcome.status === 'invalid') {
@@ -360,9 +396,10 @@ export async function refreshSession(refreshToken: unknown): Promise<RefreshResu
   }
 
   // ── 轮换成功 ──
-  // 必须再查一次账号：token 有效不代表账号还能用（可能已被禁用/删除）。
-  // 少了这一步，一个被封禁的账号可以靠 refresh 续命到 refresh TTL 上限（默认 30 天）。
-  const account = await getAccount(outcome.accountId);
+  // 账号在轮换**之前**已经查过一次（见上面的说明），这里直接复用那次结果。
+  // ⚠️ 不要在这里"再查一次"当作安全兜底 —— 那时轮换已经发生，
+  // 一旦这里抛错就会留下"token 被消费了但用户没拿到新 token"的坏状态，
+  // 用户重试还会被判定为重放。要兜底就往前兜（已经在前面兜住了）。
   const { token, expiresIn } = issueToken({
     accountId: account.accountId,
     userId: account.userId,
