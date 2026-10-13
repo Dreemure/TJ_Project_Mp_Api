@@ -15,6 +15,7 @@ import { env } from './config/env.js';
 import { routes } from './routes/index.js';
 import { contextPlugin } from './middleware/context.js';
 import { errorPlugin } from './middleware/errors.js';
+import { rateLimitPlugin } from './middleware/ratelimit.js';
 
 /**
  * 装配应用。
@@ -55,6 +56,11 @@ export function createApp() {
   return app
     .use(errorPlugin)
     .use(contextPlugin)
+    /**
+     * 限流**必须在业务路由之前**装配：它的 derive 钩子是"越早注册越早执行"，
+     * 早于 authGuard 与所有 handler，被限流的请求才不会碰库、不碰业务逻辑。
+     */
+    .use(rateLimitPlugin)
     .use(routes)
     // 兜底：任何路由都没匹配上的请求，由 errorPlugin 的 onError(NOT_FOUND) 统一处理。
     // 这里额外提供一次 GET / 的说明性响应，方便部署后直接浏览器验证"服务起来了"。

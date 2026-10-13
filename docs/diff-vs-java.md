@@ -65,8 +65,10 @@ Java 网关的白名单（`tj.auth.exclude-path`）只放行登录/文档类接�
 | 算法 | **RS256**（RSA 非对称，`JwtIssuer`） | **HS256**（对称 HMAC，`node:crypto`） |
 | 密钥分发 | 公钥走 JWKS（`/auth/v2/jwks`），网关/各服务拉公钥验签 | 一把对称密钥，只有本服务知道（`JWT_SECRET`） |
 | `iss` | `tj-auth` | `tj-mp-server` |
-| 刷新 | 有 `refresh` 接口 | **无**（见下面"已知缺口"） |
-| 登出 | Redis 吊销 | Redis 吊销（`jti` 黑名单） |
+| 访问令牌 TTL | 由 `tj-auth` 配置（较长） | **30 分钟**（`JWT_EXPIRE_SECONDS`）—— 小程序把 token 存在明文 Storage，泄露窗口必须短 |
+| 刷新 | 有 `refresh` 接口 | 有（`POST /api/auth/refresh`），且是**一次性轮换 + 重放检测**（再用即吊销整条会话链） |
+| 登出 | Redis 吊销 | Redis 吊销（`jti` 黑名单）**+ 吊销 refresh 会话链** |
+| 限流 | 网关侧 Sentinel | 本服务内 Redis 计数（IP + 账号双维度，429 + `Retry-After`），见 `architecture.md` 第十一节 |
 
 **两边互不认可对方签的 token**，这是有意的：`iss` 不同 + 算法/密钥不同，双重隔离。
 `scripts/verify-api.mjs` 里有专门的用例断言"签发方不匹配 → 401"。

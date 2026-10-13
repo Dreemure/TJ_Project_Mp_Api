@@ -88,7 +88,9 @@ node scripts/verify-api.mjs        # 全链路冒烟（会真的读写库，结�
 | `MP_PORT_SHARING` | 否 | `auto` / `reuseport` / `proxy`，见上一节 |
 | `LOG_LEVEL` | 否 | `debug` / `info` / `warn` / `error` |
 | `JWT_SECRET` | **是** | ≥32 字符，否则**拒绝启动** |
-| `JWT_EXPIRE_SECONDS` | 否 | 默认 7 天 |
+| `JWT_EXPIRE_SECONDS` | 否 | 访问令牌有效期，默认 **1800（30 分钟）**。⚠️ 曾默认 7 天，理由见 `docs/architecture.md` 第十节 |
+| `JWT_REFRESH_EXPIRE_SECONDS` | 否 | refresh 会话有效期，默认 **2592000（30 天）**。必须大于上面的值 |
+| `RATE_LIMIT_*` | 否 | 限流开关/阈值/降级策略，**默认开启**（登录 10/分+60/时，读 240/分，写 60/分）。理由见 `.env.example` |
 | `MYSQL_*` | 否 | 默认 `root@127.0.0.1:3306`；`MYSQL_DB_*` 配分库名 |
 | `MYSQL_POOL_SIZE` / `MYSQL_CONNECT_TIMEOUT_MS` | 否 | 默认 `5` / `3000`。⚠️ **每个 worker 各持一个池**，worker 数 × 池大小 = 实际连接数 |
 | `REDIS_*` | 否 | 默认 `127.0.0.1:6379` 无密码 |
@@ -131,12 +133,16 @@ node scripts/verify-api.mjs        # 全链路冒烟（会真的读写库，结�
 
 | 方法 | 路径 | 说明 |
 |:--|:--|:--|
-| POST | `/wx-login` | `wx.login()` 的 `code` 换 openid → 签发本站 token |
+| POST | `/wx-login` | `wx.login()` 的 `code` 换 openid → 签发**一对**令牌（`token` + `refreshToken`） |
 | POST | `/phone-login` | `getPhoneNumber` 的 `code` 一键登录 |
-| GET | `/config-status` | 前端预检：微信/支付凭据配了没、token 有效期 |
+| POST | `/refresh` | 用 `refreshToken` 换新的一对（**一次性轮换**；同一个用第二次 → 判定重放 → **吊销整条会话链**） |
+| GET | `/config-status` | 前端预检：微信/支付凭据配了没、两种 token 的有效期 |
 | GET | `/me` 🔒 | 当前账号 |
-| POST | `/logout` 🔒 | 把当前 token 拉黑（Redis，cluster 下各 worker 共享） |
+| POST | `/logout` 🔒 | 拉黑当前 access token + **吊销 refresh 会话**（不带 `refreshToken` 时吊销该账号全部会话） |
 | GET | `/accounts/:accountId` 👤 | 按 id 查账号状态（**运维排查用**，只返回 4 个非敏感字段） |
+
+> ⚠️ 前端并发 401 必须**单飞**（同一时刻只发一次刷新），否则自己把自己踢下线 ——
+> 原因与做法见 `docs/api.md` 的 1.2 节。
 
 ### 课程 `/api/course`
 
@@ -230,10 +236,12 @@ src/
   services/         业务规则（唯一能改业务的地方）
   db/               mysql.ts（连接池 + 参数化助手）/ redis.ts（快速失败 + 降级）
   middleware/       auth.ts（登录态）/ context.ts（requestId + reply）/ errors.ts（全局错误）
-  utils/            jwt / wxpay-sign / xml / http / errors / cast / logger / response / snowflake
+                    ratelimit.ts（Redis 计数限流：IP + 账号双维度 / 429 + Retry-After）
+  utils/            jwt / client-ip / wxpay-sign / xml / http / errors / cast / logger / response / snowflake
 db/migrations/      本服务自己的建表脚本（只加表，不改 Java 侧结构）
 scripts/            migrate.mjs（迁移）+ verify-*.mjs（验收）+ probe-*.mjs（平台能力探测）
-docs/               架构、接口、与 Java 的差异、为什么不做请求签名
+                    lib/harness.mjs = 安全加固实测脚本的公共脚手架（断言/请求/假微信）
+docs/               架构、接口、与 Java 的差异、为什么不做请求签名（含证书固定为何做不到）
 ```
 
 ## 七、验收门禁
@@ -242,7 +250,24 @@ docs/               架构、接口、与 Java 的差异、为什么不做请求
 pnpm run typecheck                 # 必须 0 错误
 pnpm run build                     # 必须通过
 node scripts/verify-cluster.mjs    # 多 worker 分发 + 错误路径（不需要依赖）
-node scripts/verify-api.mjs        # 全链路冒烟（需要 MySQL/Redis + 已迁移）
+node scripts/verify-api.mjs        # 全链路冒烟 86 项断言（需要 MySQL/Redis + 已迁移）
 ```
 
-`verify-api.mjs` 会真的写库（用固定测试账号 `999999999999999999`，结束后连自己建的行一起删干净）。
+安全加固的两组专项实测（都需要服务端已启动，用法写在各自文件头）：
+
+```bash
+# refresh 轮换 / 重放检测 / 登出吊销 / 并发刷新语义
+#   服务端要带假微信入口并把访问令牌 TTL 调到最小可配值（60 秒）：
+#   JWT_EXPIRE_SECONDS=61, WX_MINIAPP_APPID/SECRET 任意值,
+#   WX_CODE2SESSION_URL=http://127.0.0.1:18081/jscode2session
+node scripts/verify-refresh.mjs http://127.0.0.1:8080
+
+# 限流：429 + Retry-After、多 worker 计数共享、登录类更严、伪造 XFF 不能逃逸
+#   服务端要把阈值调小（RATE_LIMIT_READ_PER_MINUTE=12 等，见文件头）
+node scripts/verify-ratelimit.mjs http://127.0.0.1:8080            # 第 1~3 节
+#   Redis 故障策略要单独跑（脚本不会替你去停 Redis）：
+#   docker stop <redis> ; node scripts/verify-ratelimit.mjs --only=4 ; docker start <redis>
+```
+
+`verify-api.mjs` 会真的写库（用固定测试账号 `999999999999999999`，结束后连自己建的行一起删干净）；
+`verify-refresh.mjs` 会写一行 mock 账号（`openid=mock-openid-verify-refresh`）并在结束时删除。

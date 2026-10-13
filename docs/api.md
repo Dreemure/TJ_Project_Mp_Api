@@ -53,17 +53,55 @@ Authorization: Bearer <token>
 token 由 `/api/auth/wx-login` 或 `/api/auth/phone-login` 返回，**由本服务自己签发**。
 ⚠️ Java 侧签发的 token 在本服务**无效**（算法与 `iss` 都不同），反之亦然。
 
+**一对令牌**（登录与刷新都返回这一对）：
+
+| 字段 | 是什么 | 默认有效期 | 存哪 |
+|:--|:--|:--|:--|
+| `token` | 访问令牌（HS256 JWT），每个业务请求都带它 | **30 分钟**（`JWT_EXPIRE_SECONDS`） | 客户端内存/Storage |
+| `refreshToken` | 刷新令牌，**只**用于 `POST /api/auth/refresh` | **30 天**（`JWT_REFRESH_EXPIRE_SECONDS`） | 客户端 Storage + 服务端 Redis |
+
+**续期流程**（前端的正确做法）：
+
+```
+业务请求 → 401 → POST /api/auth/refresh（带 refreshToken）
+        → 拿到新的一对 → 用新 token **重放**刚才那个请求
+```
+
+⚠️ **三条硬约束，写错了会出安全问题或把用户踢下线**：
+
+1. **refresh token 是一次性的**：换到新的一对之后，旧的那个立即失效；
+2. **并发刷新必须单飞**：同一个 refresh token 用第二次会被判定为**重放**，
+   服务端会**吊销整条会话链**（该会话下的 access token 一起拉黑，用户必须重新登录）。
+   所以小程序端 `utils/request.ts` 里并发 401 只发**一次**刷新请求，
+   所有等待者共享结果后各自重放自己的原请求；
+3. **refresh 接口不要带 Authorization**：来续期的客户端持有的正是已经过期的 access token，
+   带不带都不影响，但带上会让日志里多一条无用的 401。
+
 ### 1.3 错误码
 
 | code | 含义 | 前端该怎么办 |
 |:--|:--|:--|
 | 400 | 参数不对 | 展示 `msg`（已经写成可读的一句话，如 `pageNo: 期望 ≥ 1`） |
-| 401 | 未登录 / 登录已失效 | 清 token + 跳登录页 |
+| 401 | 未登录 / 登录已失效 | 有 `refreshToken` 就先刷新并重放原请求；刷新失败再清 token + 跳登录页 |
 | 403 | 越权（读了不属于自己的数据） | 提示无权限，不要重试 |
 | 404 | 资源不存在 | 提示"课程不存在或已下架"这类文案 |
 | 409 | 冲突（例如重复购买） | 展示 `msg`，引导去"我的课程" |
-| 503 | **分两种**：依赖不可用（可重试）/ 服务端没配凭据（重试无用） | 看 `msg`：含"未配置"就是后者，不要自动重试 |
+| 429 | **请求过于频繁（限流）** | 读 `Retry-After`（秒）提示用户稍后再试；**不要自动重试**，更不要循环重试 |
+| 503 | **分三种**：依赖不可用 / 服务端没配凭据 / 限流计数不可用（`RATE_LIMIT_FAIL_MODE=closed`） | 看 `msg`：含"未配置"就是配置问题，不要自动重试 |
 | 500 | 服务内部错误 | 提示 + 带上 `requestId` 让用户反馈；**不会返回堆栈** |
+
+**429 的响应头**（限流触发时一定带）：
+
+```
+Retry-After: 37                 # 还要等多少秒（RFC 9110）
+X-RateLimit-Limit: 240          # 该档位的阈值
+X-RateLimit-Remaining: 0
+X-RateLimit-Reset: 37
+X-RateLimit-Scope: ip | account # 是哪个维度拦的（按 IP 还是按账号）
+X-RateLimit-Rule: read/1m:ip    # 哪条规则拦的，排查时用
+```
+
+> 阈值与分档理由见 `.env.example` 的"限流"一节与 `docs/architecture.md` 第十节。
 
 ### 1.4 所有 id 都是字符串
 
@@ -97,12 +135,19 @@ URL 参数也不例外（`/api/course/detail/1549025085494521857`）。
 ```json
 {
   "token": "eyJ...",
-  "expiresIn": 604800,
-  "userInfo": { "accountId": "…", "userId": "…", "nickName": "…", "icon": "…", "linked": false }
+  "expiresIn": 1800,
+  "refreshToken": "rt.xxxxxxxxxxxxxxxxxxxxxx.yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+  "refreshExpiresIn": 2592000,
+  "userInfo": { "accountId": "…", "userId": "…", "name": "…", "icon": "…", "linked": false }
 }
 ```
 
 `linked=true` 表示按手机号匹配到了 Java 侧的老账号（`userId` = `link_user_id`）。
+
+> `refreshToken` / `refreshExpiresIn` 是**新增字段**：原来的 `token` / `expiresIn` 名字与含义都没变，
+> 老客户端忽略新字段即可照常工作（只是会在 30 分钟后需要重新登录）。
+> 服务端 Redis 不可用时 `refreshToken` 会返回 `null`（**照常登录**，只是这一次没有续期能力）——
+> 登录是唯一的入口，缓存抖动不该让所有人进不来。
 
 **503**：服务端没配 `WX_MINIAPP_APPID` / `WX_MINIAPP_SECRET` 时返回，`msg` 会说清缺什么。
 前端可以先打 `/config-status` 预检，避免用户点了按钮才报错。
@@ -118,23 +163,64 @@ URL 参数也不例外（`/api/course/detail/1549025085494521857`）。
 响应形状与 `/wx-login` 相同。⚠️ 手机号登录的账号**没有 openid**，
 调 `/api/pay/prepay` 会得到明确提示（小程序支付必须要 openid）。
 
+### POST `/refresh`
+
+用 refresh token 换**新的一对** token。**不需要登录**（来续期的正是已过期的一方）。
+
+```json
+{ "refreshToken": "rt.…" }
+```
+
+**200**：与登录同形（`token` / `expiresIn` / `refreshToken` / `refreshExpiresIn` / `userInfo`）。
+
+**错误**：
+
+| HTTP | 什么时候 | msg |
+|:--|:--|:--|
+| 400 | `refreshToken` 缺失或格式非法（含键注入尝试） | 参数校验失败 |
+| 401 | token 不存在 / 已过期 / 账号被禁用 | `登录已失效，请重新登录` |
+| 401 | **重放检测触发**（这个 token 已经被用过一次） | `检测到登录凭证被重复使用，为保护账号安全已强制下线，请重新登录` |
+| 503 | Redis 不可用 | `会话存储暂时不可用…`（这个操作必须真的发生，**不降级**） |
+
+⚠️ **轮换语义**：每次调用都会签发新的 refresh token 并让旧的一步失效。
+重放检测触发时**整条链**（这次登录会话）都会被吊销，包括配对的 access token
+（被写进 Redis 黑名单，残余窗口为 0）。服务端同时记一条 `warn` 日志
+（`检测到 refresh token 重放…`）—— 这是"账号可能已被入侵"的唯一信号，应当接监控告警。
+
 ### GET `/config-status`
 
 不需要登录。前端登录页预检用：
 
 ```json
-{ "wxConfigured": false, "wxPayConfigured": false, "tokenExpireSeconds": 604800 }
+{ "wxConfigured": false, "wxPayConfigured": false, "tokenExpireSeconds": 1800, "refreshExpireSeconds": 2592000 }
 ```
 
 **不泄露任何凭据内容**，只说配没配。
 
 ### GET `/me` 🔒
 
-当前账号：`{ accountId, userId, openid, nickName, icon, linked, status, createTime }`。
+当前账号：`{ accountId, userId, openid, cellPhone, name, icon, linked, status, createTime }`。
 
 ### POST `/logout` 🔒
 
-把当前 token 的 `jti` 写进 Redis 黑名单（cluster 下各 worker 共享）。响应 `{ loggedOut: true }`。
+拉黑当前 access token 的 `jti`，**并吊销 refresh 会话**。
+请求体可选：
+
+```json
+{ "refreshToken": "rt.…" }
+```
+
+| 传了 refreshToken | 行为 |
+|:--|:--|
+| 是 | 只吊销**这一条**会话（其它设备不受影响） |
+| 否（老客户端、手工调用） | 吊销该账号的**全部** refresh 会话（宁杀错不放过） |
+
+响应：`{ "loggedOut": true, "refreshRevoked": { "mode": "chain"|"all"|"none", "chains": 1 } }`。
+
+> ⚠️ 为什么"不带 refreshToken 就全杀"：登出的语义是"我退出了"。
+> 只拉黑 access token 的话，那条 refresh 链还能把会话续命到它的 TTL（默认 30 天）——
+> 用户以为退出了，实际上还有一条能换出新 token 的链路。多杀几个会话的代价（重新登录）
+> 远小于留一个静默后门的代价。
 
 ### GET `/accounts/:accountId` 👤
 

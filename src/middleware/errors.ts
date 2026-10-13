@@ -89,6 +89,15 @@ export const errorPlugin = new Elysia({ name: 'mp/error' }).onError({ as: 'globa
       cause: error.cause instanceof Error ? error.cause.message : undefined,
     });
     set.status = error.httpStatus;
+    /**
+     * 错误自带的响应头（当前只有限流的 `Retry-After` 与 `X-RateLimit-*`）。
+     * ⚠️ 必须在 onError 里落到 `set.headers`：这条路径**绕过了路由 handler**，
+     * handler 里对 `set` 的任何操作都不会执行。实测过"429 有信封但没 Retry-After"
+     * 就是漏了这一句。
+     */
+    if (error.headers) {
+      for (const [key, value] of Object.entries(error.headers)) set.headers[key] = value;
+    }
     return fail(error, requestId);
   }
 

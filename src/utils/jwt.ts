@@ -40,6 +40,17 @@ function sign(data: string): string {
   return createHmac('sha256', env.auth.jwtSecret).update(data).digest('base64url');
 }
 
+/**
+ * 生成一个新的 `jti`（token 唯一 id）。
+ *
+ * 单独暴露出来，是因为 **refresh 轮换需要提前拿到它**（见 {@link IssueTokenInput.jti}）；
+ * 用 `issueToken({accountId:'0'})` 去"骗"一个 jti 出来是能跑，但那是在
+ * 语义上撒谎 —— 读代码的人会以为真的签了一个账号为 0 的 token。
+ */
+export function newJti(): string {
+  return randomBytes(16).toString('hex');
+}
+
 export interface IssueTokenInput {
   /** 账号 id（mp_account.id） */
   accountId: string;
@@ -47,11 +58,19 @@ export interface IssueTokenInput {
   userId: string;
   /** 账号类型标记，便于将来区分小程序/员工 */
   type?: string;
+  /**
+   * 预生成的 jti（可选）。只有 refresh 轮换会用到：
+   * 那个 jti 必须**在轮换脚本执行之前**就定下来 ——
+   * 它要作为"这条链当前持有的 access token"原子地写进链元数据，
+   * 这样重放检测触发时才能把配对的 access token 一起拉黑。
+   * 不传则随机生成（登录、测试签发都走这条路径）。
+   */
+  jti?: string;
 }
 
 export function issueToken(input: IssueTokenInput): { token: string; expiresIn: number; jti: string } {
   const now = Math.floor(Date.now() / 1000);
-  const jti = randomBytes(16).toString('hex');
+  const jti = input.jti ?? newJti();
   const payload: JwtPayload = {
     sub: input.accountId,
     uid: input.userId,

@@ -23,6 +23,7 @@ import { env } from '../config/env.js';
 import { pingMysql, type DependencyHealth } from '../db/mysql.js';
 import { pingRedis, redisTarget } from '../db/redis.js';
 import { contextPlugin } from '../middleware/context.js';
+import { describeRateLimit } from '../middleware/ratelimit.js';
 import { checkAccountTable } from '../services/auth.service.js';
 import { payReadiness } from '../services/pay.service.js';
 import { searchBackend } from '../services/search.service.js';
@@ -50,6 +51,16 @@ interface HealthReport {
     wxLogin: boolean;
     wxPay: { configured: boolean; missing: string[]; signType: string; notifyUrlConfigured: boolean };
     search: ReturnType<typeof searchBackend>;
+    /**
+     * 限流当前**实际生效**的配置。
+     * 为什么放进 /health 而不是只在启动日志里打一遍：
+     * 启动日志是多进程各打一份、还会被后续日志淹没；
+     * 而"限流到底开着没有、阈值多少、Redis 挂了会不会放行"是排障时
+     * 第一个要看的东西（收到 429 的用户报障时，运维需要一个能直接查的入口）。
+     */
+    rateLimit: ReturnType<typeof describeRateLimit>;
+    /** token TTL（秒）—— 排查"为什么这么快就掉线"时要看它 */
+    token: { accessExpireSeconds: number; refreshExpireSeconds: number };
   };
   snowflake: ReturnType<typeof snowflakeIdentity>;
 }
@@ -76,6 +87,11 @@ async function buildReport(): Promise<HealthReport> {
       wxLogin: isWxConfigured(),
       wxPay: payReadiness(),
       search: searchBackend(),
+      rateLimit: describeRateLimit(),
+      token: {
+        accessExpireSeconds: env.auth.expireSeconds,
+        refreshExpireSeconds: env.auth.refreshExpireSeconds,
+      },
     },
     snowflake: snowflakeIdentity(),
   };

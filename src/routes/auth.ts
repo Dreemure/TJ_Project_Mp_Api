@@ -22,7 +22,14 @@ import { Elysia, t } from 'elysia';
 import { contextPlugin } from '../middleware/context.js';
 import { env, isWxConfigured, isWxPayConfigured } from '../config/env.js';
 import { authGuard, optionalAuth } from '../middleware/auth.js';
-import { getAccount, phoneLogin, revokeToken, wxLogin } from '../services/auth.service.js';
+import {
+  getAccount,
+  phoneLogin,
+  refreshSession,
+  revokeSessionOnLogout,
+  revokeToken,
+  wxLogin,
+} from '../services/auth.service.js';
 
 /** 公开路由：登录类接口不能要求已登录 */
 export const publicAuthRoutes = new Elysia({ prefix: '/api/auth', tags: ['认证'] })
@@ -61,6 +68,34 @@ export const publicAuthRoutes = new Elysia({ prefix: '/api/auth', tags: ['认证
       detail: { summary: '手机号一键登录' },
     }
   )
+  .post(
+    /**
+     * 刷新令牌。
+     *
+     * ⚠️ **必须放在"公开路由"这一组里**（实测踩过）：本组不能挂 authGuard ——
+     * 来续期的客户端持有的正是**已经过期的** access token，
+     * 要求它先登录等于这个接口永远返回 401「请先登录后再操作」，
+     * 而 401 恰好是触发它来刷新的原因，形成死循环。
+     * 鉴权靠 refresh token 本身（一次性、存 Redis、可吊销、重放会吊销整条链）。
+     */
+    '/refresh',
+    async ({ body, reply }) => {
+      const result = await refreshSession(body.refreshToken);
+      return reply(result);
+    },
+    {
+      body: t.Object({
+        /** 登录/上次刷新返回的 refreshToken（一次性：换到新的一对之后，这一个立即失效） */
+        refreshToken: t.String({ minLength: 40, maxLength: 256, description: '登录返回的 refreshToken' }),
+      }),
+      detail: {
+        summary: '刷新访问令牌（refresh 轮换：返回新的一对 token，旧的立即失效）',
+        description:
+          '同一个 refreshToken 用第二次会被判定为重放，**整条会话链会被吊销**（需要重新登录）。' +
+          '前端并发 401 时必须做单飞（同一时刻只发一次刷新），否则会自己把自己踢下线。',
+      },
+    }
+  )
   .get(
     '/config-status',
     ({ reply }) =>
@@ -69,7 +104,10 @@ export const publicAuthRoutes = new Elysia({ prefix: '/api/auth', tags: ['认证
         // 而不是等用户点了按钮才报错（不泄露任何凭据内容，只说配没配）
         wxConfigured: isWxConfigured(),
         wxPayConfigured: isWxPayConfigured(),
+        /** 访问令牌有效期（秒）。⚠️ 字段名保持不变：老前端在读它 */
         tokenExpireSeconds: env.auth.expireSeconds,
+        /** refresh 会话有效期（秒）；前端据此决定"还要不要留 refreshToken" */
+        refreshExpireSeconds: env.auth.refreshExpireSeconds,
       }),
     { detail: { summary: '登录相关能力开关（供前端预检）' } }
   );
@@ -83,13 +121,39 @@ export const privateAuthRoutes = new Elysia({ prefix: '/api/auth', tags: ['认�
   })
   .post(
     '/logout',
-    async ({ jti, reply }) => {
-      // 拉黑当前 token。用 Redis 而不是进程内存：cluster 下各 worker 内存不共享，
-      // 只记在进程内的话会出现"在 worker A 登出、下一个请求落到 worker B 又通过了"。
+    async ({ jti, account, body, reply }) => {
+      // 1) 拉黑当前 access token。用 Redis 而不是进程内存：cluster 下各 worker 内存不共享，
+      //    只记在进程内的话会出现"在 worker A 登出、下一个请求落到 worker B 又通过了"。
       await revokeToken(jti, Math.floor(Date.now() / 1000) + env.auth.expireSeconds);
-      return reply({ loggedOut: true });
+
+      /**
+       * 2) 吊销 refresh 会话（**这一条原来漏了**）。
+       *    只拉黑 access token 的话，refresh token 还能把会话续命到它的 TTL（默认 30 天）——
+       *    用户看到"已退出登录"，实际后台还有一条能换出新 token 的链路，
+       *    这是最容易被忽略的一种后门。
+       *
+       *    带 refreshToken → 只吊销这一条会话（其它设备不受影响）；
+       *    没带（老客户端、手工调用）→ 吊销该账号的全部会话，宁杀错不放过。
+       */
+      const revoked = await revokeSessionOnLogout(body?.refreshToken, account.accountId);
+      return reply({ loggedOut: true, refreshRevoked: revoked });
     },
-    { detail: { summary: '登出（把当前 token 拉黑）' } }
+    {
+      /**
+       * ⚠️ body 必须是 `t.Optional(...)`：老客户端（以及 scripts/verify-api.mjs）
+       * 调登出时**不带任何 body**。把 body 变成必填等于让所有老客户端登出直接 400 ——
+       * 那是"退出登录失败"，用户会以为没退成功，其实是校验拦的。
+       */
+      body: t.Optional(
+        t.Object({
+          refreshToken: t.Optional(t.String({ maxLength: 256, description: '本机的 refreshToken（可选）' })),
+        })
+      ),
+      detail: {
+        summary: '登出（拉黑当前 access token + 吊销 refresh 会话）',
+        description: '不带 refreshToken 时会吊销该账号的全部 refresh 会话（宁杀错不放过）。',
+      },
+    }
   );
 
 /**

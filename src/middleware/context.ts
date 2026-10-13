@@ -32,6 +32,17 @@ export const contextPlugin = new Elysia({ name: 'mp/context' })
     // 顺手带上跨域与安全相关的响应头。这里不引 @elysiajs/cors：
     // 小程序端是原生请求、没有浏览器同源限制，只需要给 H5 调试留一条路。
     set.headers['x-content-type-options'] = 'nosniff';
+    /**
+     * 处理这个请求的 worker pid。
+     *
+     * 为什么值得占一个响应头（而不是只放在 /health 里）：
+     * cluster 相关故障的排查**第一步永远是"这个请求落到哪个 worker 了"** ——
+     * 限流计数是不是共享的、缓存是不是每进程一份、某个 worker 状态是否异常，
+     * 都要先定位到进程。而 /health 只覆盖探针路径，真正出问题的是业务请求
+     * （多 worker 限流共享计数的实测证据就是靠这个头拿到的）。
+     * 也不泄露有价值的信息：/health 与 /version 本来就返回 pid。
+     */
+    set.headers['x-worker-pid'] = String(process.pid);
   })
   .onAfterResponse(({ request }) => {
     // 请求结束后释放引用，避免 WeakMap 里堆着已经用不到的 key

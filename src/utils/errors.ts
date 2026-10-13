@@ -17,6 +17,14 @@ export const ErrorCode = {
   FORBIDDEN: 403,
   NOT_FOUND: 404,
   CONFLICT: 409,
+  /**
+   * 请求过于频繁（RFC 6585）。**必须与 503 分开**：
+   *   429 = "你发得太快了，等一会儿再来"（客户端可保持登录态、只需退避）
+   *   503 = "服务端现在不行"（可能要去查依赖）
+   * 两者的客户端行为完全不同，混用一个码会让前端做出错误的动作
+   * （比如把限流当成故障去疯狂重试，恰好把服务打得更死）。
+   */
+  TOO_MANY_REQUESTS: 429,
   /** 依赖不可用（MySQL / Redis / 微信接口连不上）—— 可重试 */
   DEPENDENCY: 503,
   /** 服务端自身配置缺失（例如没配微信凭据）—— 重试无用，要改配置 */
@@ -36,14 +44,30 @@ export class AppError extends Error {
   readonly code: ErrorCodeValue;
   readonly httpStatus: number;
   readonly expose: boolean;
+  /**
+   * 需要额外写进响应头的字段（目前只有限流用：`Retry-After`）。
+   *
+   * 为什么挂在错误对象上、而不是让限流中间件自己去设 `set.headers`：
+   * 中间件是在 `derive` 阶段抛出这个错误的，而真正生成响应的是 `onError` 处理器
+   * （`middleware/errors.ts`）。错误对象是这两者之间**唯一可靠的传参通道** ——
+   * 谁抛的、谁处理的都换不得，把"客户端还得等几秒"这条信息随错误一起传过去，
+   * 才不会出现"429 但没有 Retry-After"这种半截实现。
+   */
+  readonly headers?: Record<string, string>;
 
-  constructor(code: ErrorCodeValue, httpStatus: number, message: string, options?: { cause?: unknown }) {
+  constructor(
+    code: ErrorCodeValue,
+    httpStatus: number,
+    message: string,
+    options?: { cause?: unknown; headers?: Record<string, string> }
+  ) {
     super(message);
     this.name = 'AppError';
     this.code = code;
     this.httpStatus = httpStatus;
     this.expose = true;
     if (options?.cause !== undefined) this.cause = options.cause;
+    if (options?.headers !== undefined) this.headers = options.headers;
   }
 
   static badRequest(message: string, cause?: unknown): AppError {
@@ -64,6 +88,48 @@ export class AppError extends Error {
 
   static conflict(message: string): AppError {
     return new AppError(ErrorCode.CONFLICT, 409, message);
+  }
+
+  /**
+   * 限流触发。`retryAfterSeconds` 会写进 `Retry-After` 响应头（RFC 6585 + RFC 9110）。
+   *
+   * ⚠️ 没有 `Retry-After` 的 429 是不完整的：客户端只能靠猜。
+   * 猜错的两个方向都有代价 —— 猜短了继续打（限流白做），
+   * 猜长了用户白等（体验无谓变差）。
+   *
+   * @param scope 是哪个维度触发的（`ip` / `account`），便于排查与前端文案
+   */
+  static tooManyRequests(
+    message: string,
+    retryAfterSeconds: number,
+    extra?: { limit?: number; scope?: string; rule?: string }
+  ): AppError {
+    const retryAfter = Math.max(1, Math.ceil(retryAfterSeconds));
+    const headers: Record<string, string> = {
+      'retry-after': String(retryAfter),
+    };
+    if (extra?.limit !== undefined) {
+      headers['x-ratelimit-limit'] = String(extra.limit);
+      // 触发限流时剩余额度就是 0 —— 显式写出来，省得客户端去猜
+      headers['x-ratelimit-remaining'] = '0';
+    }
+    headers['x-ratelimit-reset'] = String(retryAfter);
+    if (extra?.scope) headers['x-ratelimit-scope'] = extra.scope;
+    if (extra?.rule) headers['x-ratelimit-rule'] = extra.rule;
+    return new AppError(ErrorCode.TOO_MANY_REQUESTS, 429, message, { headers });
+  }
+
+  /**
+   * 限流**计数**本身不可用，且策略选择"拒绝"（`RATE_LIMIT_FAIL_MODE=closed`）。
+   *
+   * ⚠️ 刻意用 503 而不是 429：调用方并没有发得太快，是服务端暂时无法判断。
+   * 用 429 会让客户端以为"退避一下就好"，而实际上它退避多久都没用 ——
+   * 这是在用一个错误的码掩盖故障，排查时会绕远路。
+   */
+  static rateLimitUnavailable(message: string): AppError {
+    return new AppError(ErrorCode.DEPENDENCY, 503, message, {
+      headers: { 'retry-after': '1' },
+    });
   }
 
   /**

@@ -108,8 +108,61 @@ export const env = {
 
   auth: {
     jwtSecret: str('JWT_SECRET'),
-    expireSeconds: int('JWT_EXPIRE_SECONDS', 7 * 24 * 3600),
+    /**
+     * 访问令牌 TTL。默认从 7 天（604800）**收紧到 30 分钟**。
+     *
+     * 为什么改默认值而不是"只让部署方去调"：默认值就是事实上的生产配置 ——
+     * 一个 7 天有效的 bearer token，一旦从明文 Storage 里泄露，攻击者有 7 天窗口，
+     * 而 JWT 是**无状态**的，服务端没有便宜的办法把单个 token 收回来
+     * （只能靠黑名单，那是另一份状态）。
+     * 缩短 TTL 是唯一"不增加服务端状态就能缩小泄露窗口"的手段。
+     *
+     * 30 分钟的依据：小程序的一次连续使用（看课/下单）远短于这个时长，
+     * 而 refresh token（30 天，一次性、可吊销）保证用户不会被频繁要求重新登录。
+     * 调整时请连带看 `JWT_REFRESH_EXPIRE_SECONDS` 与 docs/architecture.md 的说明。
+     */
+    expireSeconds: int('JWT_EXPIRE_SECONDS', 30 * 60),
+    /**
+     * refresh token TTL。**不放进 JWT**：它是"随机串 + Redis 里的一条记录"，
+     * 因为一次性使用与重放检测都必须依赖服务端状态，JWT 的自包含特性在这里没有价值。
+     */
+    refreshExpireSeconds: int('JWT_REFRESH_EXPIRE_SECONDS', 30 * 24 * 3600),
     issuer: str('JWT_ISSUER', 'tj-mp-server'),
+  },
+
+  /**
+   * 限流（Redis 计数，**不是**进程内存 —— cluster 下进程内存等于把阈值乘以 worker 数）。
+   *
+   * 阈值不是拍脑袋定的，选值理由写在 `.env.example` 与 docs/architecture.md 里，
+   * 这里只强调两条设计前提：
+   *   1. 登录类接口（未认证、可被暴力枚举）严，读接口（首页一次要点 4~6 个）宽；
+   *   2. Redis 不可用时**默认放行**（fail-open）。限流是保护措施、不是鉴权，
+   *      把可用性押在一次缓存抖动上不划算。需要反过来时可设 RATE_LIMIT_FAIL_MODE=closed。
+   */
+  ratelimit: {
+    enabled: bool('RATE_LIMIT_ENABLED', true),
+    /** open = Redis 不可用时放行；closed = 返回 503（不是 429，见 middleware/ratelimit.ts） */
+    failMode: (() => {
+      const raw = str('RATE_LIMIT_FAIL_MODE', 'open').toLowerCase();
+      if (raw === 'open' || raw === 'closed') return raw as 'open' | 'closed';
+      throw new Error(`环境变量 RATE_LIMIT_FAIL_MODE 只能是 open/closed，当前值为 "${raw}"`);
+    })(),
+    /**
+     * 是否信任 `X-Forwarded-For` / `X-Real-IP`。
+     * auto = 仅当主进程处于 proxy 形态时信任（那些头是我们自己的主进程注入的）；
+     * 单进程/reuseport 形态下这两个头完全由客户端控制，信任它等于把限流交给攻击者。
+     */
+    trustProxy: (() => {
+      const raw = str('RATE_LIMIT_TRUST_PROXY', 'auto').toLowerCase();
+      if (raw === 'auto') return 'auto' as const;
+      if (['true', '1', 'yes'].includes(raw)) return true;
+      if (['false', '0', 'no'].includes(raw)) return false;
+      throw new Error(`环境变量 RATE_LIMIT_TRUST_PROXY 只能是 auto/true/false，当前值为 "${raw}"`);
+    })(),
+    login: { perMinute: int('RATE_LIMIT_LOGIN_PER_MINUTE', 10), perHour: int('RATE_LIMIT_LOGIN_PER_HOUR', 60) },
+    refresh: { perMinute: int('RATE_LIMIT_REFRESH_PER_MINUTE', 20), perHour: int('RATE_LIMIT_REFRESH_PER_HOUR', 120) },
+    read: { perMinute: int('RATE_LIMIT_READ_PER_MINUTE', 240) },
+    write: { perMinute: int('RATE_LIMIT_WRITE_PER_MINUTE', 60) },
   },
 
   wx: {
@@ -159,6 +212,8 @@ export function isWxPayConfigured(): boolean {
  */
 export function assertRequiredConfig(): void {
   const problems: string[] = [];
+  /** 非致命项：说出来但不拒绝启动（安全语义被放宽时至少留下痕迹） */
+  const warnings: string[] = [];
 
   if (env.auth.jwtSecret === '') {
     problems.push(
@@ -195,11 +250,65 @@ export function assertRequiredConfig(): void {
     problems.push(`WXPAY_SIGN_TYPE 只能是 MD5 或 HMAC-SHA256，当前值为 "${env.wxpay.signType}"`);
   }
 
+  // ── token TTL：这三条都是"配错了不会报错、但安全语义已经变了"的典型 ──
+  if (env.auth.expireSeconds < 60) {
+    problems.push(
+      `JWT_EXPIRE_SECONDS 至少 60 秒，当前值为 ${env.auth.expireSeconds}。` +
+        '过短的访问令牌会让每个请求都在刷新，客户端来不及用就过期了。'
+    );
+  }
+  if (env.auth.refreshExpireSeconds <= env.auth.expireSeconds) {
+    problems.push(
+      `JWT_REFRESH_EXPIRE_SECONDS(${env.auth.refreshExpireSeconds}) 必须大于 JWT_EXPIRE_SECONDS(${env.auth.expireSeconds})。` +
+        '否则"用 refresh 换新 token"这件事在时间上就不成立了。'
+    );
+  }
+  if (env.auth.expireSeconds > 24 * 3600) {
+    // 只警告不拒绝：允许特殊场景放宽，但要让部署者知道自己在放宽什么。
+    // ⚠️ 这里**不能用 logger**：logger.ts 反过来 import 本文件，
+    // 在模块初始化阶段引它会造成循环依赖（读到半初始化的 env）。
+    // 所以这一条走 stderr —— 它本来就是给"看启动输出的人"看的。
+    warnings.push(
+      `访问令牌 TTL = ${env.auth.expireSeconds} 秒（超过 1 天）。` +
+        '本服务的设计是"短 TTL 访问令牌 + 一次性 refresh 轮换"，' +
+        '把访问令牌设这么长会让泄露窗口等于该时长（refresh 的价值也随之下降）。'
+    );
+  }
+
+  // ── 限流阈值：0 或负数不是"关闭限流"，而是"拒绝一切请求"，必须挡住这种误配 ──
+  const limits: Array<[string, number]> = [
+    ['RATE_LIMIT_LOGIN_PER_MINUTE', env.ratelimit.login.perMinute],
+    ['RATE_LIMIT_LOGIN_PER_HOUR', env.ratelimit.login.perHour],
+    ['RATE_LIMIT_REFRESH_PER_MINUTE', env.ratelimit.refresh.perMinute],
+    ['RATE_LIMIT_REFRESH_PER_HOUR', env.ratelimit.refresh.perHour],
+    ['RATE_LIMIT_READ_PER_MINUTE', env.ratelimit.read.perMinute],
+    ['RATE_LIMIT_WRITE_PER_MINUTE', env.ratelimit.write.perMinute],
+  ];
+  for (const [key, value] of limits) {
+    if (!Number.isInteger(value) || value < 1) {
+      problems.push(`${key} 必须是 >= 1 的整数，当前值为 ${value}（想关闭限流请设 RATE_LIMIT_ENABLED=false）`);
+    }
+  }
+  if (env.ratelimit.login.perHour < env.ratelimit.login.perMinute) {
+    problems.push('RATE_LIMIT_LOGIN_PER_HOUR 不能小于 RATE_LIMIT_LOGIN_PER_MINUTE');
+  }
+  if (env.ratelimit.refresh.perHour < env.ratelimit.refresh.perMinute) {
+    problems.push('RATE_LIMIT_REFRESH_PER_HOUR 不能小于 RATE_LIMIT_REFRESH_PER_MINUTE');
+  }
+
   if (problems.length > 0) {
     throw new Error(
       '配置校验失败，服务拒绝启动：\n' +
         problems.map((p, i) => `  ${i + 1}. ${p}`).join('\n') +
         '\n\n  请参照 .env.example 补全后重试（本地开发复制为 .env）。'
+    );
+  }
+
+  if (warnings.length > 0) {
+    process.stderr.write(
+      '\n⚠️  配置告警（不阻止启动，但请确认是有意为之）：\n' +
+        warnings.map((w, i) => `  ${i + 1}. ${w}`).join('\n') +
+        '\n\n'
     );
   }
 }
@@ -218,6 +327,11 @@ export function describeConfig(): Record<string, unknown> {
     mysql: `${env.mysql.user}@${env.mysql.host}:${env.mysql.port} pool=${env.mysql.poolSize}`,
     redis: `${env.redis.host}:${env.redis.port}/${env.redis.db}`,
     jwtSecret: mask(env.auth.jwtSecret),
+    token: `access=${env.auth.expireSeconds}s refresh=${env.auth.refreshExpireSeconds}s`,
+    rateLimit: env.ratelimit.enabled
+      ? `on failMode=${env.ratelimit.failMode} login=${env.ratelimit.login.perMinute}/min+` +
+        `${env.ratelimit.login.perHour}/h read=${env.ratelimit.read.perMinute}/min write=${env.ratelimit.write.perMinute}/min`
+      : 'off',
     wx: `appid=${env.wx.appid === '' ? '(未配置)' : mask(env.wx.appid)} secret=${mask(env.wx.secret)}`,
     wxpay: `mchId=${env.wxpay.mchId === '' ? '(未配置)' : mask(env.wxpay.mchId)} apiKey=${mask(env.wxpay.apiKey)}`,
     userAutoCreate: env.business.userAutoCreate,

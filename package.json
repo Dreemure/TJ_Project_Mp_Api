@@ -15,7 +15,9 @@
     "start": "node dist/index.js",
     "start:single": "node dist/worker.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "verify:cluster": "node scripts/verify-cluster.mjs"
+    "verify:cluster": "node scripts/verify-cluster.mjs",
+    "verify:refresh": "node scripts/verify-refresh.mjs",
+    "verify:ratelimit": "node scripts/verify-ratelimit.mjs"
   },
   "dependencies": {
     "@elysia/node": "1.4.6",
