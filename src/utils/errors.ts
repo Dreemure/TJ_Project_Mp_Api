@@ -1,0 +1,116 @@
+/**
+ * 业务错误类型与统一错误码。
+ *
+ * 为什么要区分这么多"种类"而不是随手 throw new Error：
+ *   错误处理中间件需要据此决定 **HTTP 状态码** 与 **对前端暴露多少信息**。
+ *   把内部异常（SQL 报错、连接超时）原样回给前端，既暴露实现细节
+ *   （表名、字段名、甚至 SQL 片段），又让前端无法区分"我传错了"和"服务端炸了"。
+ *
+ * 与 Java 侧的对应关系见 docs/diff-vs-java.md：
+ *   两边都用 `{code, msg, data, requestId}` 信封，成功码都是 200。
+ */
+
+export const ErrorCode = {
+  SUCCESS: 200,
+  BAD_REQUEST: 400,
+  UNAUTHORIZED: 401,
+  FORBIDDEN: 403,
+  NOT_FOUND: 404,
+  CONFLICT: 409,
+  /** 依赖不可用（MySQL / Redis / 微信接口连不上）—— 可重试 */
+  DEPENDENCY: 503,
+  /** 服务端自身配置缺失（例如没配微信凭据）—— 重试无用，要改配置 */
+  NOT_CONFIGURED: 503,
+  INTERNAL: 500,
+} as const;
+
+export type ErrorCodeValue = (typeof ErrorCode)[keyof typeof ErrorCode];
+
+/**
+ * 可预期的业务错误。抛出后由全局错误处理转成标准信封。
+ *
+ * `expose` 语义：msg 是否可以直接给前端看。业务错误都是 true；
+ * 内部错误构造时 msg 只写日志，前端统一看到"服务内部错误"。
+ */
+export class AppError extends Error {
+  readonly code: ErrorCodeValue;
+  readonly httpStatus: number;
+  readonly expose: boolean;
+
+  constructor(code: ErrorCodeValue, httpStatus: number, message: string, options?: { cause?: unknown }) {
+    super(message);
+    this.name = 'AppError';
+    this.code = code;
+    this.httpStatus = httpStatus;
+    this.expose = true;
+    if (options?.cause !== undefined) this.cause = options.cause;
+  }
+
+  static badRequest(message: string, cause?: unknown): AppError {
+    return new AppError(ErrorCode.BAD_REQUEST, 400, message, { cause });
+  }
+
+  static unauthorized(message = '登录已失效，请重新登录'): AppError {
+    return new AppError(ErrorCode.UNAUTHORIZED, 401, message);
+  }
+
+  static forbidden(message = '没有权限执行该操作'): AppError {
+    return new AppError(ErrorCode.FORBIDDEN, 403, message);
+  }
+
+  static notFound(message = '资源不存在'): AppError {
+    return new AppError(ErrorCode.NOT_FOUND, 404, message);
+  }
+
+  static conflict(message: string): AppError {
+    return new AppError(ErrorCode.CONFLICT, 409, message);
+  }
+
+  /**
+   * 服务端**配置**缺失。刻意用 503 而不是 500：
+   * 500 会让运维以为进程崩了去翻堆栈，而实际上只要补一个环境变量就能好。
+   * 同时 msg 直接说清缺哪一项，前端弹出来就是一句能指导动作的话。
+   */
+  static notConfigured(message: string): AppError {
+    return new AppError(ErrorCode.NOT_CONFIGURED, 503, message);
+  }
+
+  /** 依赖不可用。msg 里带上是哪个依赖，避免"服务不可用"这种没法排查的提示 */
+  static dependency(message: string, cause?: unknown): AppError {
+    return new AppError(ErrorCode.DEPENDENCY, 503, message, { cause });
+  }
+
+  static internal(message = '服务内部错误', cause?: unknown): AppError {
+    return new AppError(ErrorCode.INTERNAL, 500, message, { cause });
+  }
+
+  static isAppError(e: unknown): e is AppError {
+    return e instanceof AppError;
+  }
+}
+
+/**
+ * 把 MySQL / ioredis 的底层错误翻译成**说得清**的依赖错误。
+ *
+ * 不做这层翻译的话，容器没启动时前端会收到
+ * "connect ECONNREFUSED 127.0.0.1:3306"（500 堆栈），
+ * 对调用方毫无意义；翻译后是"数据库暂时不可用"。
+ * 原始错误仍放进 cause 并记入日志，排查信息不丢。
+ */
+export function toDependencyError(e: unknown, dependency: 'MySQL' | 'Redis'): AppError {
+  const raw = e instanceof Error ? e.message : String(e);
+  const code = (e as { code?: string } | null)?.code ?? '';
+  const detail =
+    code === 'ECONNREFUSED'
+      ? '连接被拒绝（服务未启动或端口不对）'
+      : code === 'ETIMEDOUT' || code === 'PROTOCOL_SEQUENCE_TIMEOUT'
+        ? '连接超时'
+        : code === 'ENOTFOUND'
+          ? '主机名无法解析'
+          : code === 'ER_ACCESS_DENIED_ERROR'
+            ? '账号或密码错误'
+            : code === 'ER_BAD_DB_ERROR'
+              ? '数据库不存在'
+              : '不可用';
+  return AppError.dependency(`${dependency} ${detail}`, e);
+}

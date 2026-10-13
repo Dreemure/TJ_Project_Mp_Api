@@ -1,0 +1,10 @@
+# pnpm 11 起，pnpm 设置不再从 package.json 的 "pnpm" 字段读取，必须放在本文件。
+#
+# allowBuilds：pnpm 默认**不执行**依赖的 install/postinstall 脚本（供应链防护）。
+# esbuild（tsx 的底层依赖）必须在安装期落地平台二进制，否则 tsx 无法运行；
+# 不显式允许时 `pnpm install` 会以退出码 1 + ERR_PNPM_IGNORED_BUILDS 结束。
+#
+# ⚠️ 只放行确有必要的那一个包。不要图省事把 allowBuilds 写成"全部允许"，
+# 那等于放弃 pnpm 的供应链防护（本项目其它依赖都不需要构建脚本）。
+allowBuilds:
+  esbuild: true
