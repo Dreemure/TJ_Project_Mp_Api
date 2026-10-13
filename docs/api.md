@@ -26,8 +26,21 @@
 - 分页数据的 `data` 形状固定：
 
 ```json
-{ "total": 42, "pages": 5, "pageNo": 1, "pageSize": 10, "list": [ ] }
+{ "total": 42, "pageNo": 1, "pageSize": 10, "list": [ ] }
 ```
+
+> ⚠️ **没有 `pages` 字段**（曾经在本文件里写成有，是错的）。
+> 当前返回 `total` / `pageNo` / `pageSize` / `list` 四项。
+> 前端判断"还有没有下一页"请用：
+>
+> ```js
+> const hasMore = pageNo * pageSize < total
+> ```
+>
+> 或用更稳的"本页返回条数不足 `pageSize`"作为兜底 —— 后者不依赖 `total` 是否准确，
+> 在数据被并发增删时也不会多请求一页空的。
+> 若将来后端要补 `pages`，那属于**新增字段**（向后兼容），但在此之前
+> **不要按"它有 `pages`"来写前端**。
 
 ### 1.2 认证
 
