@@ -13,7 +13,7 @@ importers:
     dependencies:
       '@elysia/node':
         specifier: 1.4.6
-        version: 1.4.6(elysia@1.4.30(@sinclair/typebox@0.34.52)(exact-mirror@0.2.7(@sinclair/typebox@0.34.52))(file-type@20.5.0)(openapi-types@12.1.3)(typescript-native-bridge@6.0.3-bridge.18.tsgo.7.0.2))
+        version: 1.4.6(elysia@1.4.30(@sinclair/typebox@0.34.52)(exact-mirror@0.2.7(@sinclair/typebox@0.34.52))(file-type@22.1.1)(openapi-types@12.1.3)(typescript-native-bridge@6.0.3-bridge.18.tsgo.7.0.2))
       '@sinclair/typebox':
         specifier: ^0.34.41
         version: 0.34.52
@@ -22,13 +22,13 @@ importers:
         version: 16.6.1
       elysia:
         specifier: 1.4.30
-        version: 1.4.30(@sinclair/typebox@0.34.52)(exact-mirror@0.2.7(@sinclair/typebox@0.34.52))(file-type@20.5.0)(openapi-types@12.1.3)(typescript-native-bridge@6.0.3-bridge.18.tsgo.7.0.2)
+        version: 1.4.30(@sinclair/typebox@0.34.52)(exact-mirror@0.2.7(@sinclair/typebox@0.34.52))(file-type@22.1.1)(openapi-types@12.1.3)(typescript-native-bridge@6.0.3-bridge.18.tsgo.7.0.2)
       exact-mirror:
         specifier: ^0.2.7
         version: 0.2.7(@sinclair/typebox@0.34.52)
       file-type:
-        specifier: ^20.4.1
-        version: 20.5.0
+        specifier: ^22.1.1
+        version: 22.1.1
       ioredis:
         specifier: ^5.4.2
         version: 5.11.1
@@ -221,8 +221,8 @@ packages:
   '@sinclair/typebox@0.34.52':
     resolution: {integrity: sha512-XiMQh7qqVlxZzcVD+kkGMNGMzcTrDMLWI7S4x7z1MkCkbDPrekpZXEUK0eZqZFMuHQg2a2DZOcDIh9o5v3Gonw==}
 
-  '@tokenizer/inflate@0.2.7':
-    resolution: {integrity: sha512-MADQgmZT1eKjp06jpI2yozxaU9uVs4GzzgSL+uEq7bVcJ9V1ZXQkeGNql1fsSI0gMy1vhvNTNbUqrx+pZfJVmg==}
+  '@tokenizer/inflate@0.4.1':
+    resolution: {integrity: sha512-2mAv+8pkG6GIZiF1kNg1jAjh27IDxEPKwdGul3snfztFerfPGI1LjDezZp3i7BElXompqEtPmoPx6c2wgtWsOA==}
     engines: {node: '>=18'}
 
   '@tokenizer/token@0.3.0':
@@ -334,12 +334,9 @@ packages:
   fast-decode-uri-component@1.0.1:
     resolution: {integrity: sha512-WKgKWg5eUxvRZGwW8FvfbaH7AXSh2cL+3j5fMGzUMCxWBJ3dV3a7Wz8y2f/uQ0e3B6WmodD3oS54jTQ9HVTIIg==}
 
-  fflate@0.8.3:
-    resolution: {integrity: sha512-tbZNuJrLwGUp3zshBtdy4W+ORxZuIh8a5ilyIEQDC5rY1f3U20JMry0Ll3WBzU58EZKsEuJFXhb5gwv8CsPvgA==}
-
-  file-type@20.5.0:
-    resolution: {integrity: sha512-BfHZtG/l9iMm4Ecianu7P8HRD2tBHLtjXinm4X62XBOYzi7CYA7jyqfJzOvXHqzVrVPYqBo2/GvbARMaaJkKVg==}
-    engines: {node: '>=18'}
+  file-type@22.1.1:
+    resolution: {integrity: sha512-sEB0oStmeLGtpmSAD88RDNuLsvhv4iC3u0lE25CUvfCULvj49xoQ3l3K525Vn+ZzsZ6DOLajQCV6RmhwwhqiJg==}
+    engines: {node: '>=22'}
 
   fsevents@2.3.3:
     resolution: {integrity: sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw==}
@@ -412,8 +409,8 @@ packages:
   standard-as-callback@2.1.0:
     resolution: {integrity: sha512-qoRRSyROncaz1z0mvYqIE4lCd9p2R90i6GxW3uZv5ucSu8tU7B5HXUP1gG8pVZsYNVaXjk8ClXHPttLyxAL48A==}
 
-  strtok3@10.4.0:
-    resolution: {integrity: sha512-zzNQzrgQUNHyFFDzGCkzgWPgxiBcfwqg+/RNK9cZHKRH95KuCKxqXBXe+jC/1Xq+MRLAe/DkizyPe3kR37QV3w==}
+  strtok3@10.3.5:
+    resolution: {integrity: sha512-ki4hZQfh5rX0QDLLkOCj+h+CVNkqmp/CMf8v8kZpkNVK6jGQooMytqzLZYUVYIZcFZ6yDB70EfD8POcFXiF5oA==}
     engines: {node: '>=18'}
 
   token-types@6.1.2:
@@ -441,10 +438,10 @@ snapshots:
 
   '@borewit/text-codec@0.2.2': {}
 
-  '@elysia/node@1.4.6(elysia@1.4.30(@sinclair/typebox@0.34.52)(exact-mirror@0.2.7(@sinclair/typebox@0.34.52))(file-type@20.5.0)(openapi-types@12.1.3)(typescript-native-bridge@6.0.3-bridge.18.tsgo.7.0.2))':
+  '@elysia/node@1.4.6(elysia@1.4.30(@sinclair/typebox@0.34.52)(exact-mirror@0.2.7(@sinclair/typebox@0.34.52))(file-type@22.1.1)(openapi-types@12.1.3)(typescript-native-bridge@6.0.3-bridge.18.tsgo.7.0.2))':
     dependencies:
       crossws: 0.4.15(srvx@0.11.22)
-      elysia: 1.4.30(@sinclair/typebox@0.34.52)(exact-mirror@0.2.7(@sinclair/typebox@0.34.52))(file-type@20.5.0)(openapi-types@12.1.3)(typescript-native-bridge@6.0.3-bridge.18.tsgo.7.0.2)
+      elysia: 1.4.30(@sinclair/typebox@0.34.52)(exact-mirror@0.2.7(@sinclair/typebox@0.34.52))(file-type@22.1.1)(openapi-types@12.1.3)(typescript-native-bridge@6.0.3-bridge.18.tsgo.7.0.2)
       srvx: 0.11.22
 
   '@esbuild/aix-ppc64@0.28.2':
@@ -529,10 +526,9 @@ snapshots:
 
   '@sinclair/typebox@0.34.52': {}
 
-  '@tokenizer/inflate@0.2.7':
+  '@tokenizer/inflate@0.4.1':
     dependencies:
       debug: 4.4.3
-      fflate: 0.8.3
       token-types: 6.1.2
     transitivePeerDependencies:
       - supports-color
@@ -582,13 +578,13 @@ snapshots:
 
   dotenv@16.6.1: {}
 
-  elysia@1.4.30(@sinclair/typebox@0.34.52)(exact-mirror@0.2.7(@sinclair/typebox@0.34.52))(file-type@20.5.0)(openapi-types@12.1.3)(typescript-native-bridge@6.0.3-bridge.18.tsgo.7.0.2):
+  elysia@1.4.30(@sinclair/typebox@0.34.52)(exact-mirror@0.2.7(@sinclair/typebox@0.34.52))(file-type@22.1.1)(openapi-types@12.1.3)(typescript-native-bridge@6.0.3-bridge.18.tsgo.7.0.2):
     dependencies:
       '@sinclair/typebox': 0.34.52
       cookie: 1.1.1
       exact-mirror: 0.2.7(@sinclair/typebox@0.34.52)
       fast-decode-uri-component: 1.0.1
-      file-type: 20.5.0
+      file-type: 22.1.1
       memoirist: 0.4.0
       openapi-types: 12.1.3
     optionalDependencies:
@@ -629,12 +625,10 @@ snapshots:
 
   fast-decode-uri-component@1.0.1: {}
 
-  fflate@0.8.3: {}
-
-  file-type@20.5.0:
+  file-type@22.1.1:
     dependencies:
-      '@tokenizer/inflate': 0.2.7
-      strtok3: 10.4.0
+      '@tokenizer/inflate': 0.4.1
+      strtok3: 10.3.5
       token-types: 6.1.2
       uint8array-extras: 1.6.0
     transitivePeerDependencies:
@@ -706,7 +700,7 @@ snapshots:
 
   standard-as-callback@2.1.0: {}
 
-  strtok3@10.4.0:
+  strtok3@10.3.5:
     dependencies:
       '@tokenizer/token': 0.3.0
 
