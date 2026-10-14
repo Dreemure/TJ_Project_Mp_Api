@@ -17,7 +17,11 @@ updates:
       time: '09:00'
       timezone: Asia/Shanghai
     open-pull-requests-limit: 5
-    target-branch: main
+    # ⚠️ 必须是**本仓库真实存在的分支**：本仓库默认分支是 `master`，**没有 `main`**。
+    #    Dependabot 找不到目标分支会让那次定时检查直接报错，
+    #    而"定时的 CI 出错"很少有人会去看，于是长期静默失效。
+    #    改名/新增默认分支时，这里与 workflows/ci.yaml 的 on.push.branches 要一起改。
+    target-branch: master
     commit-message:
       prefix: 'chore(deps)'
       include: scope
@@ -52,7 +56,7 @@ updates:
       time: '09:00'
       timezone: Asia/Shanghai
     open-pull-requests-limit: 5
-    target-branch: main
+    target-branch: master
     commit-message:
       prefix: 'chore(ci)'
     groups:
