@@ -220,11 +220,23 @@ jobs:
           LIVE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/health/live)
           test "$LIVE" = "200" || { echo "::error::/health/live 期望 200，实际 $LIVE"; exit 1; }
 
-          # /health 必须如实报告依赖状态为 down（不能谎报 ok）
+          # /health 必须如实报告依赖状态（不能谎报 ok）
+          #
+          # ⚠️ 判定口径来自 src/routes/health.ts：
+          #      status = mysql.ok ? (redis.ok && migrations.ok ? 'ok' : 'degraded') : 'down'
+          #    MySQL 是关键依赖（课程/订单/账号都在它上面），**它挂了就是 down**；
+          #    Redis / 迁移未跑只算 degraded。
+          #    这里故意把两个依赖都打成不可用，所以期望的是 **down**（不是 degraded）。
           HEALTH=$(curl -sS http://127.0.0.1:8080/health)
           echo "GET /health → $HEALTH"
           echo "$HEALTH" | grep -q '"status":"down"' || { echo "::error::依赖不可用时 /health 应报告 status=down"; exit 1; }
-          echo "$HEALTH" | grep -q '"mysql":false'   || { echo "::error::/health 应报告 mysql=false"; exit 1; }
+
+          # ⚠️ `mysql` 是**对象**不是布尔：`"mysql":{"ok":false,"latencyMs":…,"error":…}`。
+          #    第一版这里写的是 `grep -q '"mysql":false'` —— 那个模式**永远匹配不上**，
+          #    于是这一步会无条件失败。这类"断言写错方向"的错在本地读代码看不出来，
+          #    是把服务真的在无依赖状态下起起来、对照实际响应体才发现并改对的。
+          echo "$HEALTH" | grep -q '"mysql":{"ok":false' || { echo "::error::/health 应报告 mysql.ok=false"; exit 1; }
+          echo "$HEALTH" | grep -q '"redis":{"ok":false' || { echo "::error::/health 应报告 redis.ok=false"; exit 1; }
 
           # /health/ready 必须 503（就绪探针）
           READY=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/health/ready)
@@ -253,6 +265,10 @@ jobs:
     name: 集成测试（refresh 轮换 / 多进程分发）
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # ⚠️ 放在 job 级是为了**只有一处来源**：它既要在"启动服务"步骤里 export，
+    #    又要在后面断言 worker 分发数时用作期望值。写在两处早晚会不同步。
+    env:
+      WEB_CONCURRENCY: '4'
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -289,23 +305,56 @@ jobs:
       # 只用**本仓库内**的 migration 建表。
       # 这也是这一节能自包含的原因：refresh / ratelimit / cluster 三个脚本
       # 只依赖 tj_user.mp_account（本仓库建）与 Redis，不需要主后端那份业务库表。
-      - name: 建表
+      - name: 准备数据库并建表
         shell: bash
         run: |
           set -e
+
+          # ⚠️ 两件事都必须做，而且两件都是**在本地按 CI 的参数实跑一遍才发现的**
+          #    —— 光读文件看不出来，文件头写的执行方式也漏了这两步。
+          #
+          # ① 必须先建库。`001_mp_tables.sql` 里是 `USE \`tj_user\``，它假定库已存在
+          #    （正常部署时由 Java 侧的 db/schema.sql 创建）。直接跑 migration 会以
+          #    `ERROR 1049 (42000): Unknown database 'tj_user'` 失败。
+          #
+          # ② **五个业务库都要建，哪怕只是空库**。`/health` 与 `/health/ready` 会
+          #    `pingMysql('course')`（`SELECT 1`），而 `src/config/env.ts` 里一共用到
+          #    五个库：tj_user / tj_course / tj_learning / tj_trade / tj_pay。
+          #    缺 tj_course 时 mysql.ok=false → status 变成 down →
+          #    下面"等 status:ok"的就绪判断会**永远等不到**，两个集成 job 全部卡死超时。
+          #    `SELECT 1` 只需要库能连上，不需要任何表，所以建空库就够。
+          #
+          # ⚠️ 排序规则必须与 Java 侧 `TJ_Project_Api/db/schema.sql` 一致：
+          #    那边是 utf8mb4 / utf8mb4_0900_ai_ci，而本容器默认是 utf8mb4_unicode_ci
+          #    （compose 里给了 --collation-server）。MySQL 的
+          #    `CREATE DATABASE IF NOT EXISTS` 是"已存在就完全不动"，**谁先建谁定调** ——
+          #    这里若用容器默认值，之后 Java 的 schema.sql 再跑就成了空操作，
+          #    影响的是"按手机号匹配 Java 账号"这类跨库字符串比较的语义。
+          docker exec ci-mysql mysql -uroot -proot -e '
+            CREATE DATABASE IF NOT EXISTS `tj_user`     DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+            CREATE DATABASE IF NOT EXISTS `tj_course`   DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+            CREATE DATABASE IF NOT EXISTS `tj_learning` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+            CREATE DATABASE IF NOT EXISTS `tj_trade`    DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+            CREATE DATABASE IF NOT EXISTS `tj_pay`      DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;'
+
           docker exec -i ci-mysql mysql -uroot -proot --default-character-set=utf8mb4 \
             < db/migrations/001_mp_tables.sql
-          echo "--- 建出来的表 ---"
-          docker exec ci-mysql mysql -uroot -proot -N -e "SHOW TABLES FROM tj_user;"
+
+          echo "--- 库与排序规则（期望 5 个库、均为 utf8mb4_0900_ai_ci）---"
+          docker exec ci-mysql mysql -uroot -proot -N -e "SELECT SCHEMA_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME LIKE 'tj\_%';"
+
+          echo "--- tj_user 下的表 ---"
+          docker exec ci-mysql mysql -uroot -proot -N -e 'SHOW TABLES FROM `tj_user`;'
 
       - name: 构建
         run: pnpm run build
 
-      - name: 启动服务（4 worker + 假微信入口 + 限流放宽）
+      - name: 启动服务（多 worker + 假微信入口 + 限流放宽）
         shell: bash
         run: |
           set -e
-          export WEB_CONCURRENCY=4
+          # WEB_CONCURRENCY 来自 job 级 env（单一来源，后面断言分发数时也要用）
+          export WEB_CONCURRENCY
           # proxy 模式：主进程监听并分发，多 worker 才真的并行（reuseport 在部分环境不可用）
           export MP_PORT_SHARING=proxy
           export LOG_LEVEL=warn
@@ -348,7 +397,30 @@ jobs:
         run: node scripts/verify-refresh.mjs http://127.0.0.1:8080
 
       - name: 多进程请求分发
-        run: node scripts/verify-cluster.mjs http://127.0.0.1:8080 16
+        shell: bash
+        run: |
+          set -o pipefail
+          node scripts/verify-cluster.mjs http://127.0.0.1:8080 16 2>&1 | tee /tmp/cluster.log
+
+          # ⚠️ 这个脚本**不是门禁**：它最后一句是 `process.exit(0)`，
+          #    无论 §1~§10 的断言结果如何都会以 0 退出。
+          #    直接把它当一个 CI 步骤用，就是一个"看起来在把关、其实永远不会红"的
+          #    假绿灯 —— 这也正是文件头那条"不堆假绿灯步骤"原则要避免的东西。
+          #    （这一条同样是**实跑才发现**的：本地跑出来 §5 报 ❌，退出码却还是 0。）
+          #
+          #    所以这里**自己断言它的输出**，让这一步真正有效：
+          #    §1 会打一行「去重后的 worker pid 个数：N」，N 应当等于 WEB_CONCURRENCY。
+          DISTINCT=$(grep -oE '去重后的 worker pid 个数：[0-9]+' /tmp/cluster.log | grep -oE '[0-9]+$' || true)
+          if [ -z "$DISTINCT" ]; then
+            echo "::error title=无法解析 worker 数::没能在脚本输出里找到「去重后的 worker pid 个数」"
+            exit 1
+          fi
+          echo "分发到的 worker 数 = ${DISTINCT}（期望 ${WEB_CONCURRENCY}）"
+          if [ "$DISTINCT" -lt "$WEB_CONCURRENCY" ]; then
+            echo "::error title=cluster 未真正并行::16 次请求只落到了 ${DISTINCT} 个 worker，期望 ${WEB_CONCURRENCY} 个。检查 MP_PORT_SHARING 是否为 proxy、以及主进程是否真的在轮询转发。"
+            exit 1
+          fi
+          echo "✅ 请求确实被分发到了 ${DISTINCT} 个 worker"
 
       - name: 失败时转储
         if: failure()
@@ -400,10 +472,24 @@ jobs:
             sleep 1
           done
 
-      - name: 建表
+      - name: 准备数据库并建表
+        shell: bash
         run: |
+          set -e
+          # 必须先建五个库 —— 原因见上面 integration-refresh 同名步骤的长注释：
+          #   ① migration 只 `USE tj_user`、不建库；
+          #   ② `/health` 会 ping tj_course，库不存在时 mysql.ok=false → status=down
+          #      → 下面等 `status:ok` 的就绪判断永远等不到。
+          # 排序规则要与 Java 侧 schema.sql 一致（谁先建谁定调）。
+          docker exec ci-mysql mysql -uroot -proot -e '
+            CREATE DATABASE IF NOT EXISTS `tj_user`     DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+            CREATE DATABASE IF NOT EXISTS `tj_course`   DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+            CREATE DATABASE IF NOT EXISTS `tj_learning` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+            CREATE DATABASE IF NOT EXISTS `tj_trade`    DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+            CREATE DATABASE IF NOT EXISTS `tj_pay`      DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;'
           docker exec -i ci-mysql mysql -uroot -proot --default-character-set=utf8mb4 \
             < db/migrations/001_mp_tables.sql
+          docker exec ci-mysql mysql -uroot -proot -N -e 'SHOW TABLES FROM `tj_user`;'
 
       - name: 构建
         run: pnpm run build
@@ -420,8 +506,7 @@ jobs:
           # ⚠️ 配置校验要求 perHour >= perMinute，改这两个时要成对。
           export RATE_LIMIT_READ_PER_MINUTE=12
           export RATE_LIMIT_LOGIN_PER_MINUTE=3
-          export RATE_LIMIT_LOGIN_PER_HOUR=60
-          export RATE_LIMIT_WRITE_PER_MINUTE=5
+          export RATE_LIMIT_LOGIN_PER_HOUR=60          export RATE_LIMIT_WRITE_PER_MINUTE=5
           export RATE_LIMIT_REFRESH_PER_MINUTE=5
           export RATE_LIMIT_REFRESH_PER_HOUR=60
 
@@ -431,6 +516,20 @@ jobs:
 
           export MYSQL_HOST=127.0.0.1 MYSQL_PORT=3306 MYSQL_USER=root MYSQL_PASSWORD=root
           export REDIS_HOST=127.0.0.1 REDIS_PORT=6379
+
+          # ⚠️ 把"读接口"那一档的探测端点换成**不碰业务表**的那条。
+          #
+          #    原因：CI 只建了空库（`SELECT 1` 够用，但没有 tj_course.course 这类业务表），
+          #    而脚本默认的 /api/course/list 会查表 → 返回 **503** →
+          #    「放行数 == 阈值」「429 不是 500/503」这些断言必然失败。
+          #    那种失败的原因是**业务处理器没数据**，不是限流器行为不对
+          #    （限流器那侧 429 / Retry-After / 多 worker 共享计数全是对的）——
+          #    会把人往完全错误的方向引。**这一条也是实跑才发现的。**
+          #
+          #    换端点**不改变这条用例在测什么**：`src/middleware/ratelimit.ts` 的
+          #    `classify()` 按**方法**分档（GET/HEAD/OPTIONS → 'read'），
+          #    所以任意 GET 都落在同一个 read 档上。
+          export RATELIMIT_PROBE_PATH='/api/search/hot?limit=3'
 
           nohup node dist/index.js > /tmp/server.log 2>&1 &
           echo $! > /tmp/server.pid

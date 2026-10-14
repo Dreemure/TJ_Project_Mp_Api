@@ -44,6 +44,25 @@ const ONLY = (() => {
 })();
 const shouldRun = (n) => ONLY === null || ONLY.includes(n);
 
+/**
+ * 用来打"读接口"那一档的探测端点。
+ *
+ * <p>默认是 `/api/course/list` —— 它是一条典型的业务读接口，本地跑最直观。
+ * 但它会查 `tj_course.course`：**在没有业务表的环境里（例如只跑本仓库 migration 的
+ * CI）它会返回 503**，于是"放行数 == 阈值"这类断言全部失败 ——
+ * 而失败的原因是**业务处理器**没数据，不是限流器行为不对（限流器那侧 429、
+ * Retry-After、多 worker 共享计数全是对的）。那种失败会把人引向错误的方向。</p>
+ *
+ * <p>所以这里留一个出口：`RATELIMIT_PROBE_PATH`。**默认值不变**，
+ * 正常本地验证不受影响；需要脱离业务表跑时（CI 就是这种情况）换成一条
+ * 不碰数据库的 GET 即可。</p>
+ *
+ * <p>⚠️ 换端点不会改变这条用例在测什么：`src/middleware/ratelimit.ts` 的 `classify()`
+ * 是按**方法**分档的（`method === 'GET' || 'HEAD' || 'OPTIONS'` → `'read'`），
+ * 所以任意 GET 都落在同一个 read 档上。</p>
+ */
+const READ_PROBE = process.env.RATELIMIT_PROBE_PATH?.trim() || '/api/course/list?pageSize=1';
+
 /** 固定口令：用来把"测试用的假微信"与真实 code2session 区分开（本脚本不需要它成功登录） */
 function resolveCode() {
   return { errcode: 40029, errmsg: 'invalid code（限流实测：故意让业务侧失败，只验证限流层）' };
@@ -100,8 +119,8 @@ async function main() {
         await sleep(61_000);
 
         const total = readLimit + 6;
-        const { results, byStatus, pids } = await burst('/api/course/list?pageSize=1', total);
-        note(`并发打 ${total} 次 /api/course/list → ${JSON.stringify(byStatus)}`);
+        const { results, byStatus, pids } = await burst(READ_PROBE, total);
+        note(`并发打 ${total} 次 ${READ_PROBE} → ${JSON.stringify(byStatus)}`);
         note(`处理这些请求的 worker pid：${pids.length} 个 [${pids.join(', ')}]`);
         check(`放行数 == 阈值（${readLimit}）`, (byStatus[200] ?? 0) === readLimit, `实际放行 ${byStatus[200] ?? 0}`);
         check(`其余全部 429（${total - readLimit} 次）`, (byStatus[429] ?? 0) === total - readLimit, JSON.stringify(byStatus));
@@ -130,13 +149,13 @@ async function main() {
         );
 
         // 窗口内的第二次冲击：应该**一次都不放行**（计数是共享的、连续的）
-        const second = await burst('/api/course/list?pageSize=1', 5);
+        const second = await burst(READ_PROBE, 5);
         note(`同一窗口内再打 5 次 → ${JSON.stringify(second.byStatus)}`);
         check('同一窗口内继续请求仍然全部 429（计数没有被 worker 分片）', (second.byStatus[429] ?? 0) === 5, JSON.stringify(second.byStatus));
 
         note('等待 61 秒让窗口过期…');
         await sleep(61_000);
-        const afterWindow = await api(BASE, '/api/course/list?pageSize=1');
+        const afterWindow = await api(BASE, READ_PROBE);
         check('窗口过期后恢复放行（不会永久锁死）', afterWindow.status === 200, `HTTP ${afterWindow.status}`);
       }
     }
@@ -200,7 +219,7 @@ async function main() {
         note('停止方式（本项目实测用的容器）：docker stop tjxt-hardening-redis');
         note('恢复方式：docker start tjxt-hardening-redis');
       } else if (cfg?.failMode === 'closed') {
-        const r = await api(BASE, '/api/course/list?pageSize=1');
+        const r = await api(BASE, READ_PROBE);
         note(`Redis 不可用 + failMode=closed → HTTP ${r.status} ${r.text.slice(0, 160)}`);
         check('策略=closed 时拒绝请求', r.status === 503, `HTTP ${r.status}（期望 503）`);
         check(
@@ -210,7 +229,7 @@ async function main() {
         check('仍然带 Retry-After（告诉客户端可以稍后重试）', Number(r.header['retry-after']) > 0, r.header['retry-after']);
       } else {
         const results = await Promise.all([
-          api(BASE, '/api/course/list?pageSize=1'),
+          api(BASE, READ_PROBE),
           api(BASE, '/api/search/hot?limit=3'),
           api(BASE, '/api/course/categories/tree'),
         ]);

@@ -17,10 +17,27 @@
 --    但登录/下单类接口会报 "Table 'tj_user.mp_account' doesn't exist"，
 --    会被 /health 归类为"依赖/迁移未完成"，不是代码 bug。
 --
--- 执行方式：
+-- ⚠️ **前置条件：`tj_user` 库必须已存在**。本脚本第 28 行是 `USE \`tj_user\``，
+--    它只建自己的表、**不建库**（正常部署里那个库由 Java 侧的
+--    `TJ_Project_Api/db/schema.sql` 创建）。
+--    在**全新的 MySQL** 上直接跑本脚本会以
+--    `ERROR 1049 (42000): Unknown database 'tj_user'` 失败 ——
+--    这个坑是在按 CI 的参数实跑一遍时才暴露的（README 式的执行方式漏写了这一步）。
+--
+-- 执行方式（全新环境，两条都要）：
+--   mysql -h127.0.0.1 -P3306 -uroot -proot -e \
+--     "CREATE DATABASE IF NOT EXISTS \`tj_user\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;"
 --   mysql -h127.0.0.1 -P3306 -uroot -proot < db/migrations/001_mp_tables.sql
 -- 或（容器内）：
+--   docker exec <mysql容器> mysql -uroot -proot -e \
+--     'CREATE DATABASE IF NOT EXISTS `tj_user` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;'
 --   docker exec -i <mysql容器> mysql -uroot -proot < db/migrations/001_mp_tables.sql
+--
+-- ⚠️ 建库时的排序规则要与 Java 侧 schema.sql 一致（`utf8mb4_0900_ai_ci`）。
+--    MySQL 的 `CREATE DATABASE IF NOT EXISTS` 是"已存在就完全不动"，**谁先建谁定调** ——
+--    若这里用了别的排序规则，之后 Java 的 schema.sql 再跑就成了空操作，
+--    整个库的排序规则与本项目其它环境不一致，影响的是"按手机号匹配 Java 账号"
+--    这类跨库字符串比较的语义。
 --
 -- 幂等：全部使用 CREATE TABLE IF NOT EXISTS，可重复执行。
 -- ============================================================================

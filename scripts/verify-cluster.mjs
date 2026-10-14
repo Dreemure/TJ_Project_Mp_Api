@@ -82,7 +82,7 @@ section('4) 参数校验：不合法入参应返回 400 + 字段级说明');
   console.log(r.status === 400 ? '  ✅ 校验生效并给出可读提示' : '  ⚠️ 期望 400，实际见上');
 }
 
-section('5) 缺微信凭据：/api/auth/wx-login 应返回"说明原因"的错误，而不是 500 堆栈');
+section('5) 微信登录不可用时应返回"说明原因"的错误，而不是 500 堆栈');
 {
   const response = await fetch(`${base}/api/auth/wx-login`, {
     method: 'POST',
@@ -98,8 +98,26 @@ section('5) 缺微信凭据：/api/auth/wx-login 应返回"说明原因"的错�
   } catch {
     /* ignore */
   }
-  const ok = response.status === 503 && json?.code === 503 && /未配置/.test(json?.msg ?? '') && !/\bat \w/.test(text);
-  console.log(ok ? '  ✅ 明确说明"服务端未配置微信凭据"，无堆栈' : '  ❌ 不符合预期（期望 503 + 说明原因、无堆栈）');
+
+  /*
+   * ⚠️ 这里**不能**只认一种文案。同一条"微信不可用"的链路有两条分支，取决于服务是怎么起的：
+   *   · 没配 WX_MINIAPP_APPID / SECRET → msg 说明"服务端未配置微信凭据"；
+   *   · 配了凭据但微信侧连不上（本地用假入口、或 CI 里那个 mock 已经停了）
+   *     → msg 说明"调用 code2session 失败：网络不可达"。
+   *
+   * 原实现写死了 `/未配置/`，于是在"配了凭据"的环境里**必然报 ❌** ——
+   * 而那种 ❌ 与代码质量无关，纯粹是环境不同，属于会让人误判的假告警
+   * （实测：CI 里必须设微信凭据才能登录，所以这条一直是 ❌）。
+   *
+   * 这条断言真正要守的是三件事，两条分支都适用：
+   *   ① 状态码是 503（不是 500）；② 信封里有**可读的原因**；③ 不吐堆栈。
+   */
+  const ok =
+    response.status === 503 &&
+    json?.code === 503 &&
+    /未配置|失败|不可达|超时|网络/.test(json?.msg ?? '') &&
+    !/\bat \w/.test(text);
+  console.log(ok ? '  ✅ 明确说明了失败原因，且没有堆栈' : '  ❌ 不符合预期（期望 503 + 可读原因、无堆栈）');
 }
 
 section('6) 依赖不可用：MySQL/Redis 未启动时应表现为 degraded 而不是服务崩溃');
