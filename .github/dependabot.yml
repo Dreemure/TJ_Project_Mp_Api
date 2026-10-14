@@ -1,0 +1,60 @@
+# 依赖自动更新（供应链安全的第一道防线）。
+#
+# 为什么必须有：npm 生态的漏洞通告是**持续**发生的，靠人定期 `pnpm outdated` 迟早会漏。
+# Dependabot 会在有安全更新时自动开 PR，把"要不要升"变成一个显式的决定。
+#
+# 为什么分组：补丁版本更新非常频繁，不分组一周能开十几个 PR，最后全部积压。
+
+version: 2
+
+updates:
+  # ---- 服务端依赖 ----
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '09:00'
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 5
+    target-branch: main
+    commit-message:
+      prefix: 'chore(deps)'
+      include: scope
+    groups:
+      # 补丁与次版本合并成一个 PR：这批更新风险低、数量大
+      minor-and-patch:
+        patterns: ['*']
+        update-types: ['minor', 'patch']
+      # 主版本**不分组**：升主版本要逐个 review 破坏性变更
+    ignore:
+      # ⚠️ `typescript` 被 `pnpm-workspace.yaml` 的 overrides 换成了
+      #    `typescript-native-bridge`（tsgo）。它的版本号带 prerelease 段
+      #    （`6.0.3-bridge.18.tsgo.7.0.2`），**不吃 caret / tilde 范围** ——
+      #    让 Dependabot 去升它会直接把 overrides 改成一个匹配不到的值，
+      #    后果是静默回退到官方 typescript（CI 会绿，但检查器已经不是 tsgo）。
+      #    升级方式：手动改 overrides 与 catalog 两处，见 docs/typescript-native-bridge.md。
+      - dependency-name: typescript
+      # elysia 与它自己的插件是配套关系（@elysiajs/* 依赖 elysia 的次版本），
+      # 单独升主版本容易让类型与运行时对不上。
+      - dependency-name: elysia
+        update-types: ['version-update:semver-major']
+      - dependency-name: '@elysiajs/*'
+        update-types: ['version-update:semver-major']
+
+  # ---- GitHub Actions 自身 ----
+  # 跑在 CI 里的 action 也是依赖：`actions/checkout@v4` 这类被投毒就是供应链事故。
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '09:00'
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 5
+    target-branch: main
+    commit-message:
+      prefix: 'chore(ci)'
+    groups:
+      actions:
+        patterns: ['*']

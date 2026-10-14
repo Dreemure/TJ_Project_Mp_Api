@@ -1,0 +1,73 @@
+# 复合 Action：把「装 pnpm → 装 Node → 装依赖」这三步收成一处。
+#
+# 为什么要有它：多个 job 各自复制同样一段 setup，改一处（升 Node、加 `--prefer-offline`）
+# 就得改多处，漏一处就会出现「本地绿、CI 红」这种最难查的不一致。
+#
+# ⚠️ 调用方必须先 `actions/checkout`：复合 Action 的代码在**当前仓库**里，
+#    没有 checkout 就找不到 `./.github/actions/setup`。
+#
+# ⚠️ 版本号只有一个来源：**调用方传进来的 inputs**。
+#    本文件里的 default 只是"单独用这个 action 时"的兜底，
+#    workflow 里一律显式传 `${{ env.NODE_VERSION }}` / `${{ env.PNPM_VERSION }}`。
+
+name: 安装 Node / pnpm / 依赖
+description: 检出代码后的统一准备步骤（各 job 共用，避免重复）
+
+inputs:
+  node-version:
+    description: Node.js 版本（本仓库 engines 要求 >=22）
+    required: false
+    default: '24'
+  pnpm-version:
+    description: pnpm 版本（与本仓库 pnpm-lock.yaml 的生成版本保持一致）
+    required: false
+    default: '11.24.0'
+
+runs:
+  using: composite
+  steps:
+    # ⚠️ 必须 `@v6`：本仓库 `pnpm-workspace.yaml` 用了 pnpm 11 才有的设置项
+    #    （`overrides` / `catalog` / `allowBuilds`），v4 年代的 action 不认识。
+    #    这里显式传 `version`，不依赖它去 package.json 探测（本仓库没有声明 packageManager）。
+    - name: 安装 pnpm
+      uses: pnpm/action-setup@v6
+      with:
+        version: ${{ inputs.pnpm-version }}
+
+    # ⚠️ Node 版本不能随便降：本仓库用 `typescript-native-bridge`（tsgo，Go 写的检查器），
+    #    它按平台分发二进制，要求在 **glibc ≥ 2.35** 的环境上跑。
+    #    `ubuntu-latest`（24.04）满足；**Alpine / musl 不支持**（加载即崩）。
+    #    所以这个 job 的基础镜像不能换成 alpine —— 详见 docs/typescript-native-bridge.md。
+    - name: 安装 Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+        # 缓存 pnpm store；key 由 lock 文件哈希决定，lock 不变就不会白装
+        cache: pnpm
+
+    # 复合 Action 里每一步都必须显式写 shell，否则报「shell 未指定」
+    #
+    # `--frozen-lockfile`：CI 必须用锁定的版本，不允许悄悄解析出新的依赖树。
+    #
+    # ⚠️ 本仓库的 pnpm-workspace.yaml 里 `allowBuilds` **只放行了 esbuild**
+    #    （pnpm 默认不执行依赖的 install/postinstall 脚本，这是供应链防护）。
+    #    esbuild 是 tsx 的底层依赖，不放行会导致 tsx 起不来。
+    #    如果将来新增了需要构建脚本的依赖，要显式加进白名单 —— 不要图省事全放开。
+    - name: 安装依赖
+      shell: bash
+      run: |
+        if ! pnpm install --frozen-lockfile; then
+          echo "::error title=依赖安装失败::pnpm install --frozen-lockfile 失败。绝大多数情况是 pnpm-lock.yaml 与 package.json 不一致（改了依赖但没提交 lock，或用了不同版本的 pnpm）。本地执行 pnpm install 后把 pnpm-lock.yaml 一起提交。"
+          exit 1
+        fi
+
+    # 把实际生效的版本打出来。
+    # 这里额外验证一件事：`typescript` 必须解析到 **typescript-native-bridge** ——
+    # 只改 package.json 而漏改 pnpm-workspace.yaml 的 `overrides` 时，它会静默解析回
+    # 官方 typescript（CI 照样绿，但检查器已经不是 tsgo 了）。
+    - name: 打印工具链版本
+      shell: bash
+      run: |
+        echo "node  $(node --version)"
+        echo "pnpm  $(pnpm --version)"
+        echo "ts    $(node -e "console.log(require('typescript/package.json').name + ' @ ' + require('typescript/package.json').version)")"

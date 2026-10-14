@@ -1,0 +1,512 @@
+# 持续集成：类型检查（TNB）→ 构建与产物校验 → 运行时冒烟 → 集成测试 → 依赖安全
+#
+# 设计原则（与用户端/管理端/主后端一致）：**把能在 CI 里可靠验证的全部验证掉，
+# 把必须真起中间件的单独隔离，不为了看起来热闹而堆一堆假绿灯的步骤。**
+#
+# ── 为什么是这几个 job ──────────────────────────────────────────────────────
+#   1. `permissions` 显式只读、`concurrency` 取消旧运行、每个 job 都有 `timeout-minutes`：
+#      这三条是所有 job 的公共前提（原因见用户端 ci.yaml 的说明，这里不重复）。
+#   2. `quality` 之外**单独断言 TNB 真的在跑**：`typescript` 被 `pnpm-workspace.yaml`
+#      的 `overrides` 换成了 typescript-native-bridge，但**漏改那一处时它会静默
+#      解析回官方 typescript** —— CI 照样绿，只是检查器已经不是 tsgo 了。
+#      所以这里显式校验解析路径 + 检查器横幅。
+#   3. `build` 不只跑 `tsc`，还**校验产物完整性**（每个 src/*.ts 都要有对应 dist/*.js）
+#      与**语法**（逐个 `node --check`）。原因：tsgo 是 Go 重写的 emit，
+#      与官方 tsc 不是同一份实现 —— "编译通过"不等于"产物可用"。
+#   4. `smoke` **故意不接数据库**：本服务的设计是"依赖不可用时优雅降级"，
+#      所以要证明的正是"MySQL 挂着也能起来并响应 /health/live"。
+#      这一条能抓住"某个模块在 import 阶段就崩溃"这类问题。
+#   5. 集成测试拆成**两个 job**：`verify-refresh` 需要宽松的限流阈值，
+#      `verify-ratelimit` 需要收紧的阈值（要能打出 429），两者**互相冲突**，
+#      所以各自起一个服务实例，互不干扰。
+#   6. 依赖审计**不阻断**：上游刚爆出的漏洞会让 `pnpm audit` 变红，与本次改动无关。
+#
+# ── ⚠️ CI 跑不到的（如实说明，不要假装覆盖了）────────────────────────────────
+#   `scripts/verify-api.mjs`（86 条断言：课程/订单/学习等真实读写）需要
+#   **完整业务库表**（`tj_course.course` 等），而那份 schema 在**另一个仓库**
+#   `TJ_Project_Api/db/schema.sql` 里。跨仓库 checkout 需要额外 token 与权限配置，
+#   本工作流不做这件事。跑法见文末注释。
+#
+# ── ⚠️ 平台约束（会直接影响这个文件能否工作）──────────────────────────────────
+#   本服务用 **typescript-native-bridge（tsgo）**，它按平台分发二进制，
+#   要求 **glibc ≥ 2.35**。`ubuntu-latest`（24.04）满足；
+#   **Alpine / musl 不支持**（Go 的 -buildmode=c-shared 在 musl 上加载即崩）。
+#   所以 `runs-on` 不能换成 alpine 容器，构建镜像的**构建阶段**同理。
+
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 版本号唯一来源，复合 Action 的 inputs 由各 job 显式传入。
+  # 本仓库 engines 要求 node >=22；取 24 与其它四端保持一致。
+  # pnpm 取 11.24.0 —— 本仓库没有声明 packageManager，版本只能在这里钉住。
+  NODE_VERSION: '24'
+  PNPM_VERSION: '11.24.0'
+
+jobs:
+  # ===========================================================================
+  # 类型检查：官方 tsc 换成了 tsgo，所以这里要证明"换上了"且"真的在检查"
+  # ===========================================================================
+  quality:
+    name: 类型检查（tsgo / TNB）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 准备环境
+        uses: ./.github/actions/setup
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          pnpm-version: ${{ env.PNPM_VERSION }}
+
+      # 只改 package.json 而漏改 pnpm-workspace.yaml 的 overrides 时，
+      # typescript 会静默解析回官方包 —— 那 CI 会绿，但检查器已经不是 tsgo。
+      # 这一步专门盯住它。
+      - name: 断言 typescript 解析到 typescript-native-bridge
+        shell: bash
+        run: |
+          set -e
+          RESOLVED=$(node -e "console.log(require.resolve('typescript'))")
+          echo "typescript 解析路径: $RESOLVED"
+          if ! echo "$RESOLVED" | grep -q 'typescript-native-bridge'; then
+            echo "::error title=TNB 未生效::typescript 解析到了官方包，而不是 typescript-native-bridge。请检查 pnpm-workspace.yaml 的 overrides 与 catalog（两处都要改）。"
+            exit 1
+          fi
+          echo "✅ TNB 已生效"
+
+      - name: 类型检查
+        shell: bash
+        run: |
+          set -o pipefail
+          pnpm run typecheck 2>&1 | tee /tmp/typecheck.log
+          # TNB 首次运行会打一行横幅，证明检查器是 tsgo 而不是官方 tsc
+          if grep -q 'TNB ACTIVE' /tmp/typecheck.log; then
+            echo "✅ 检查器横幅确认：tsgo（TNB）"
+          else
+            echo "::warning title=未见 TNB 横幅::类型检查没有打印 'TNB ACTIVE'，检查器可能不是 tsgo。"
+          fi
+
+  # ===========================================================================
+  # 构建 + 产物完整性 / 语法校验
+  # ===========================================================================
+  build:
+    name: 构建与产物校验
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 准备环境
+        uses: ./.github/actions/setup
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          pnpm-version: ${{ env.PNPM_VERSION }}
+
+      - name: 构建
+        run: pnpm run build
+
+      # tsgo 的 emit 是 Go 侧重新实现的，所以"编译通过"不等于"产物可用"：
+      # 这里逐个确认「有对应产物」且「语法合法」。
+      - name: 校验产物完整性与语法
+        shell: bash
+        run: |
+          set -e
+          MISSING=0
+          while IFS= read -r f; do
+            rel="${f#src/}"; rel="${rel%.ts}.js"
+            if [ ! -f "dist/$rel" ]; then echo "::error::缺少产物 dist/$rel"; MISSING=$((MISSING+1)); fi
+          done < <(find src -name '*.ts' -type f)
+
+          if [ "$MISSING" -gt 0 ]; then
+            echo "::error title=产物不完整::有 ${MISSING} 个源文件没有对应产物"
+            exit 1
+          fi
+
+          SRC_COUNT=$(find src -name '*.ts' -type f | wc -l)
+          DIST_COUNT=$(find dist -name '*.js' -type f | wc -l)
+          echo "src/*.ts = ${SRC_COUNT}，dist/*.js = ${DIST_COUNT}"
+
+          BAD=0
+          while IFS= read -r f; do
+            if ! node --check "$f" 2>/dev/null; then echo "::error::语法错误: $f"; BAD=$((BAD+1)); fi
+          done < <(find dist -name '*.js' -type f)
+
+          if [ "$BAD" -gt 0 ]; then
+            echo "::error title=产物资质不合格::${BAD} 个产物未通过 node --check"
+            exit 1
+          fi
+          echo "✅ ${DIST_COUNT} 个产物全部通过语法校验"
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: mp-server-dist
+          path: dist
+          retention-days: 7
+          if-no-files-found: error
+
+  # ===========================================================================
+  # 运行时冒烟：**故意不接数据库**，验证"依赖挂了也能起来"
+  # ===========================================================================
+  smoke:
+    name: 运行时冒烟（无依赖降级）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [build]
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 准备环境
+        uses: ./.github/actions/setup
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          pnpm-version: ${{ env.PNPM_VERSION }}
+
+      - name: 构建
+        run: pnpm run build
+
+      - name: 启动服务（MySQL 不提供，Redis 也不提供）
+        shell: bash
+        run: |
+          set -e
+          export WEB_CONCURRENCY=1
+          export LOG_LEVEL=info
+          # 端口错开，避免与别的 job 冲突（同一 runner 上其实不会冲突，这里只是明确）
+          export PORT=8080
+          nohup node dist/index.js > /tmp/server.log 2>&1 &
+          echo $! > /tmp/server.pid
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/health/live >/dev/null 2>&1; then
+              echo "✅ 服务已就绪（${i}s）"; break
+            fi
+            if [ "$i" = "30" ]; then
+              echo "::error title=服务未能启动::30 秒内 /health/live 没有返回 200"
+              echo "--- server.log ---"; cat /tmp/server.log
+              exit 1
+            fi
+            sleep 1
+          done
+
+      - name: 断言降级行为
+        shell: bash
+        run: |
+          set -e
+          echo "--- 启动日志 ---"; cat /tmp/server.log
+
+          # 依赖全挂时 /health/live 仍须 200（存活探针不依赖外部依赖）
+          LIVE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/health/live)
+          test "$LIVE" = "200" || { echo "::error::/health/live 期望 200，实际 $LIVE"; exit 1; }
+
+          # /health 必须如实报告依赖状态为 down（不能谎报 ok）
+          HEALTH=$(curl -sS http://127.0.0.1:8080/health)
+          echo "GET /health → $HEALTH"
+          echo "$HEALTH" | grep -q '"status":"down"' || { echo "::error::依赖不可用时 /health 应报告 status=down"; exit 1; }
+          echo "$HEALTH" | grep -q '"mysql":false'   || { echo "::error::/health 应报告 mysql=false"; exit 1; }
+
+          # /health/ready 必须 503（就绪探针）
+          READY=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/health/ready)
+          test "$READY" = "503" || { echo "::error::依赖不可用时 /health/ready 期望 503，实际 $READY"; exit 1; }
+
+          VERSION=$(curl -sS http://127.0.0.1:8080/version)
+          echo "GET /version → $VERSION"
+          echo "$VERSION" | grep -q '"name":"tj-mp-server"' || { echo "::error::/version 响应异常"; exit 1; }
+
+          echo "✅ 降级行为符合预期"
+
+      - name: 失败时输出日志
+        if: failure()
+        run: cat /tmp/server.log || true
+
+      - name: 停止服务
+        if: always()
+        run: |
+          if [ -f /tmp/server.pid ]; then kill "$(cat /tmp/server.pid)" 2>/dev/null || true; fi
+
+  # ===========================================================================
+  # 集成测试 ①：refresh 轮换 / 重放检测 / 登出吊销 + cluster 分发
+  #   这两个脚本要求**宽松**的限流（它们要发很多请求），阈值调大。
+  # ===========================================================================
+  integration-refresh:
+    name: 集成测试（refresh 轮换 / 多进程分发）
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 准备环境
+        uses: ./.github/actions/setup
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          pnpm-version: ${{ env.PNPM_VERSION }}
+
+      - name: 启动 MySQL 与 Redis
+        shell: bash
+        run: |
+          set -e
+          docker run -d --name ci-mysql -e MYSQL_ROOT_PASSWORD=root -p 3306:3306 \
+            mysql:8.0 --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+          docker run -d --name ci-redis -p 6379:6379 redis:7-alpine
+
+          echo "等待 MySQL…"
+          for i in $(seq 1 60); do
+            if docker exec ci-mysql mysqladmin ping -uroot -proot --silent >/dev/null 2>&1; then echo "MySQL 就绪（$((i*2))s）"; break; fi
+            if [ "$i" = "60" ]; then echo "::error::MySQL 未能就绪"; docker logs ci-mysql --tail 50; exit 1; fi
+            sleep 2
+          done
+
+          echo "等待 Redis…"
+          for i in $(seq 1 30); do
+            if docker exec ci-redis redis-cli ping >/dev/null 2>&1; then echo "Redis 就绪"; break; fi
+            sleep 1
+          done
+
+      # 只用**本仓库内**的 migration 建表。
+      # 这也是这一节能自包含的原因：refresh / ratelimit / cluster 三个脚本
+      # 只依赖 tj_user.mp_account（本仓库建）与 Redis，不需要主后端那份业务库表。
+      - name: 建表
+        shell: bash
+        run: |
+          set -e
+          docker exec -i ci-mysql mysql -uroot -proot --default-character-set=utf8mb4 \
+            < db/migrations/001_mp_tables.sql
+          echo "--- 建出来的表 ---"
+          docker exec ci-mysql mysql -uroot -proot -N -e "SHOW TABLES FROM tj_user;"
+
+      - name: 构建
+        run: pnpm run build
+
+      - name: 启动服务（4 worker + 假微信入口 + 限流放宽）
+        shell: bash
+        run: |
+          set -e
+          export WEB_CONCURRENCY=4
+          # proxy 模式：主进程监听并分发，多 worker 才真的并行（reuseport 在部分环境不可用）
+          export MP_PORT_SHARING=proxy
+          export LOG_LEVEL=warn
+
+          # 访问令牌 TTL 取配置下限 60 秒：verify-refresh 要**真的等它过期**
+          # （不是伪造 exp），所以这里不能更小 —— assertRequiredConfig 会拒绝 < 60。
+          export JWT_EXPIRE_SECONDS=60
+
+          # 这两个脚本要发大量请求，限流阈值必须放宽，否则会被 429 打断
+          export RATE_LIMIT_LOGIN_PER_MINUTE=200
+          export RATE_LIMIT_LOGIN_PER_HOUR=2000
+          export RATE_LIMIT_REFRESH_PER_MINUTE=200
+          export RATE_LIMIT_REFRESH_PER_HOUR=2000
+          export RATE_LIMIT_READ_PER_MINUTE=2000
+          export RATE_LIMIT_WRITE_PER_MINUTE=2000
+
+          # 假微信入口：端口固定 18081，脚本会自己在那里起 mock 服务
+          export WX_MINIAPP_APPID=wx-mock-appid
+          export WX_MINIAPP_SECRET=mock-secret
+          export WX_CODE2SESSION_URL=http://127.0.0.1:18081/jscode2session
+
+          export MYSQL_HOST=127.0.0.1 MYSQL_PORT=3306 MYSQL_USER=root MYSQL_PASSWORD=root
+          export REDIS_HOST=127.0.0.1 REDIS_PORT=6379
+
+          nohup node dist/index.js > /tmp/server.log 2>&1 &
+          echo $! > /tmp/server.pid
+
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8080/health/live >/dev/null 2>&1 &&
+               curl -fsS http://127.0.0.1:8080/health | grep -q '"status":"ok"'; then
+              echo "✅ 服务就绪且依赖正常（${i}s）"; break
+            fi
+            if [ "$i" = "40" ]; then
+              echo "::error::服务未能就绪"; cat /tmp/server.log; exit 1
+            fi
+            sleep 1
+          done
+
+      - name: refresh 轮换 / 重放检测 / 登出吊销
+        run: node scripts/verify-refresh.mjs http://127.0.0.1:8080
+
+      - name: 多进程请求分发
+        run: node scripts/verify-cluster.mjs http://127.0.0.1:8080 16
+
+      - name: 失败时转储
+        if: failure()
+        shell: bash
+        run: |
+          echo "--- server.log ---"; cat /tmp/server.log || true
+          echo "--- mysql ---"; docker logs ci-mysql --tail 100 || true
+
+      - name: 清理
+        if: always()
+        shell: bash
+        run: |
+          if [ -f /tmp/server.pid ]; then kill "$(cat /tmp/server.pid)" 2>/dev/null || true; fi
+          docker rm -f -v ci-mysql ci-redis || true
+
+  # ===========================================================================
+  # 集成测试 ②：限流
+  #   这个脚本要**打出 429**，所以阈值必须调小（与上面那个 job 的配置相反）
+  # ===========================================================================
+  integration-ratelimit:
+    name: 集成测试（限流）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 准备环境
+        uses: ./.github/actions/setup
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          pnpm-version: ${{ env.PNPM_VERSION }}
+
+      - name: 启动 MySQL 与 Redis
+        shell: bash
+        run: |
+          set -e
+          docker run -d --name ci-mysql -e MYSQL_ROOT_PASSWORD=root -p 3306:3306 \
+            mysql:8.0 --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+          docker run -d --name ci-redis -p 6379:6379 redis:7-alpine
+          for i in $(seq 1 60); do
+            if docker exec ci-mysql mysqladmin ping -uroot -proot --silent >/dev/null 2>&1; then echo "MySQL 就绪"; break; fi
+            sleep 2
+          done
+          for i in $(seq 1 30); do
+            if docker exec ci-redis redis-cli ping >/dev/null 2>&1; then echo "Redis 就绪"; break; fi
+            sleep 1
+          done
+
+      - name: 建表
+        run: |
+          docker exec -i ci-mysql mysql -uroot -proot --default-character-set=utf8mb4 \
+            < db/migrations/001_mp_tables.sql
+
+      - name: 构建
+        run: pnpm run build
+
+      - name: 启动服务（阈值调小，否则打不出 429）
+        shell: bash
+        run: |
+          set -e
+          export WEB_CONCURRENCY=4
+          export MP_PORT_SHARING=proxy
+          export LOG_LEVEL=warn
+
+          # 阈值调小才能触发：脚本会先读 /health 上实际生效的阈值再断言，所以这里改多少它认多少。
+          # ⚠️ 配置校验要求 perHour >= perMinute，改这两个时要成对。
+          export RATE_LIMIT_READ_PER_MINUTE=12
+          export RATE_LIMIT_LOGIN_PER_MINUTE=3
+          export RATE_LIMIT_LOGIN_PER_HOUR=60
+          export RATE_LIMIT_WRITE_PER_MINUTE=5
+          export RATE_LIMIT_REFRESH_PER_MINUTE=5
+          export RATE_LIMIT_REFRESH_PER_HOUR=60
+
+          export WX_MINIAPP_APPID=wx-mock-appid
+          export WX_MINIAPP_SECRET=mock-secret
+          export WX_CODE2SESSION_URL=http://127.0.0.1:18081/jscode2session
+
+          export MYSQL_HOST=127.0.0.1 MYSQL_PORT=3306 MYSQL_USER=root MYSQL_PASSWORD=root
+          export REDIS_HOST=127.0.0.1 REDIS_PORT=6379
+
+          nohup node dist/index.js > /tmp/server.log 2>&1 &
+          echo $! > /tmp/server.pid
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8080/health | grep -q '"status":"ok"'; then echo "✅ 服务就绪"; break; fi
+            if [ "$i" = "40" ]; then echo "::error::服务未能就绪"; cat /tmp/server.log; exit 1; fi
+            sleep 1
+          done
+
+      - name: 限流
+        run: node scripts/verify-ratelimit.mjs http://127.0.0.1:8080
+
+      - name: 失败时转储
+        if: failure()
+        shell: bash
+        run: |
+          echo "--- server.log ---"; cat /tmp/server.log || true
+          echo "--- redis keys ---"; docker exec ci-redis redis-cli --scan --pattern 'mp:*' | head -50 || true
+
+      - name: 清理
+        if: always()
+        shell: bash
+        run: |
+          if [ -f /tmp/server.pid ]; then kill "$(cat /tmp/server.pid)" 2>/dev/null || true; fi
+          docker rm -f -v ci-mysql ci-redis || true
+
+  # ===========================================================================
+  # 依赖安全（不阻断）
+  # ===========================================================================
+  audit:
+    name: 依赖安全审计
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 准备环境
+        uses: ./.github/actions/setup
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          pnpm-version: ${{ env.PNPM_VERSION }}
+
+      - name: pnpm audit
+        run: pnpm audit --audit-level=high
+
+  # ===========================================================================
+  # 聚合门禁
+  # ===========================================================================
+  ci-ok:
+    name: CI 全部通过
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # 聚合门禁：任何被 needs 的 job 失败/取消，这个 job 就不会通过，分支保护据此判定。
+    # `if: always()` + 检查 needs 结果，是为了让「上游被取消」也能正确判定为不通过。
+    #
+    # ⚠️ 这里**故意不含 audit** —— 它被设计成不阻断（见文件头第 6 条）。
+    needs: [quality, build, smoke, integration-refresh, integration-ratelimit]
+    if: ${{ always() }}
+    steps:
+      - name: 汇总结果
+        run: |
+          echo "quality=${{ needs.quality.result }}"
+          echo "build=${{ needs.build.result }}"
+          echo "smoke=${{ needs.smoke.result }}"
+          echo "integration-refresh=${{ needs.integration-refresh.result }}"
+          echo "integration-ratelimit=${{ needs.integration-ratelimit.result }}"
+          if [ "${{ contains(needs.*.result, 'failure') }}" = "true" ]; then
+            echo "::error::有 job 失败"
+            exit 1
+          fi
+          if [ "${{ contains(needs.*.result, 'cancelled') }}" = "true" ]; then
+            echo "::error::有 job 被取消"
+            exit 1
+          fi
+          echo "全部通过"
