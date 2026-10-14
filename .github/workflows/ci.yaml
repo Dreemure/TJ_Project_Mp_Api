@@ -55,6 +55,25 @@ env:
   NODE_VERSION: '24'
   PNPM_VERSION: '11.24.0'
 
+  # ⚠️ **CI 专用的抛掷值，不是任何环境的真实密钥。**
+  #
+  # 为什么必须有：`src/config/env.ts` 的 `assertRequiredConfig()` 会硬性要求
+  # `JWT_SECRET` 非空且 **≥ 32 字符**，否则**服务直接拒绝启动**。而真实密钥只放在
+  # `.env` 里，`.env` 被 `.gitignore` 排除（`.gitignore:7`）—— **runner 上根本没有它**。
+  #
+  # 这一条是 GitHub Actions **首次真实运行**才暴露的：
+  #   ```
+  #   配置校验失败，服务拒绝启动：
+  #     1. JWT_SECRET 未配置。本站 token 由 Elysia 自己签发与验证，没有它无法登录。
+  #   ```
+  # 表现为 `运行时冒烟` 与两个集成 job **全部**在"启动服务"那一步挂掉。
+  # 本地一直能跑，纯粹因为本机有 `.env` —— 教科书式的"本地绿、CI 红"。
+  #
+  # 写成明文是**刻意的**：它只在 CI 的一次性容器里签发/校验测试用的 token，
+  # 出了那个容器没有任何效力。**不要**把它当成可以在别处复用的密钥；
+  # 真实环境请走 `.env`（本地）或密钥管理服务（部署）。
+  JWT_SECRET: 'ci-only-throwaway-secret-never-use-outside-ci-4f8a2b1c9e7d6a3f'
+
 jobs:
   # ===========================================================================
   # 类型检查：官方 tsc 换成了 tsgo，所以这里要证明"换上了"且"真的在检查"
@@ -290,8 +309,23 @@ jobs:
           docker run -d --name ci-redis -p 6379:6379 redis:7-alpine
 
           echo "等待 MySQL…"
+          # ⚠️ 判定条件必须是**走 TCP** 的查询，不能用 `mysqladmin ping`。
+          #
+          #    MySQL 官方镜像的 entrypoint 在初始化阶段会先起一个**临时服务器**，
+          #    那个服务器带 `--skip-networking`（**仅 socket**），但它**照样响应
+          #    `mysqladmin ping`** —— 而 `docker exec ... mysql` 默认也走 socket，
+          #    所以两者都在"库还没初始化完"时就返回成功。
+          #
+          #    实测后果（GitHub Actions 首次运行）：等待循环立刻通过 →
+          #    下一步"准备数据库并建表"在真库起来之前执行 → 失败，两个集成 job 全挂。
+          #    日志里能看到 MySQL 此刻还在 `[Entrypoint] Initializing database files`。
+          #
+          #    `-h127.0.0.1 -P3306` 强制走 TCP，而临时服务器没有网络 → 只有真正的
+          #    mysqld 起来之后才会返回成功。这是区分"临时服务器"与"真服务器"的可靠口径。
           for i in $(seq 1 60); do
-            if docker exec ci-mysql mysqladmin ping -uroot -proot --silent >/dev/null 2>&1; then echo "MySQL 就绪（$((i*2))s）"; break; fi
+            if docker exec ci-mysql mysql -h127.0.0.1 -P3306 -uroot -proot -e 'SELECT 1' >/dev/null 2>&1; then
+              echo "MySQL 就绪（TCP 可用，$((i*2))s）"; break
+            fi
             if [ "$i" = "60" ]; then echo "::error::MySQL 未能就绪"; docker logs ci-mysql --tail 50; exit 1; fi
             sleep 2
           done
@@ -463,8 +497,13 @@ jobs:
           docker run -d --name ci-mysql -e MYSQL_ROOT_PASSWORD=root -p 3306:3306 \
             mysql:8.0 --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
           docker run -d --name ci-redis -p 6379:6379 redis:7-alpine
+          # 同上面 integration-refresh 的说明：必须用**走 TCP** 的查询判定就绪，
+          # `mysqladmin ping` 会被初始化阶段的临时服务器（仅 socket）骗过。
           for i in $(seq 1 60); do
-            if docker exec ci-mysql mysqladmin ping -uroot -proot --silent >/dev/null 2>&1; then echo "MySQL 就绪"; break; fi
+            if docker exec ci-mysql mysql -h127.0.0.1 -P3306 -uroot -proot -e 'SELECT 1' >/dev/null 2>&1; then
+              echo "MySQL 就绪（TCP 可用）"; break
+            fi
+            if [ "$i" = "60" ]; then echo "::error::MySQL 未能就绪"; docker logs ci-mysql --tail 50; exit 1; fi
             sleep 2
           done
           for i in $(seq 1 30); do
