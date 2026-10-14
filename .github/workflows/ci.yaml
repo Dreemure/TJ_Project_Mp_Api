@@ -284,10 +284,52 @@ jobs:
     name: 集成测试（refresh 轮换 / 多进程分发）
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # ⚠️ 放在 job 级是为了**只有一处来源**：它既要在"启动服务"步骤里 export，
-    #    又要在后面断言 worker 分发数时用作期望值。写在两处早晚会不同步。
+
+    # ⚠️⚠️ 下面这些**必须放在 job 级**，不能写在"启动服务"那一步里。
+    #
+    #    GitHub Actions 的**每一步都是独立的 shell**：在某一步里 `export` 的变量
+    #    **不会**留到下一步（这与本地"一个终端里连着跑"完全不同）。
+    #
+    #    第一版全写在"启动服务"步骤里，于是后面的脚本一个都拿不到。实测后果是
+    #    **两个看起来毫不相干的失败**：
+    #      · `verify-refresh.mjs` 自己要连 MySQL 去清理测试账号 → 缺 MYSQL_PASSWORD →
+    #        `Access denied for user 'root'@'172.17.0.1' (using password: NO)`
+    #      · `verify-ratelimit.mjs` 拿不到 `RATELIMIT_PROBE_PATH` → 退回默认的
+    #        `/api/course/list` → 空库返回 503 → 「放行数 == 阈值」等三条断言失败
+    #
+    #    一条"变量作用域"的错，表现成两处业务断言失败 —— 记在这里免得再去查第二遍。
     env:
+      # 期望的分发 worker 数：既用于启动服务，也用于后面断言 worker 数（单一来源）
       WEB_CONCURRENCY: '4'
+      # Linux 上 auto 会挑 reuseport，这里显式用 proxy，行为在各平台一致
+      MP_PORT_SHARING: proxy
+      LOG_LEVEL: warn
+
+      # 访问令牌 TTL 取配置下限 60 秒：verify-refresh 要**真的等它过期**
+      # （不是伪造 exp），所以不能更小 —— assertRequiredConfig 会拒绝 < 60。
+      JWT_EXPIRE_SECONDS: '60'
+
+      # 两个脚本要发大量请求，限流阈值必须放宽，否则会被 429 打断
+      RATE_LIMIT_LOGIN_PER_MINUTE: '200'
+      RATE_LIMIT_LOGIN_PER_HOUR: '2000'
+      RATE_LIMIT_REFRESH_PER_MINUTE: '200'
+      RATE_LIMIT_REFRESH_PER_HOUR: '2000'
+      RATE_LIMIT_READ_PER_MINUTE: '2000'
+      RATE_LIMIT_WRITE_PER_MINUTE: '2000'
+
+      # 假微信入口：端口固定 18081，脚本会自己在那里起 mock 服务
+      WX_MINIAPP_APPID: wx-mock-appid
+      WX_MINIAPP_SECRET: mock-secret
+      WX_CODE2SESSION_URL: http://127.0.0.1:18081/jscode2session
+
+      # ⚠️ 这几个**脚本自己也要用**（verify-refresh 直接连库），所以必须是 job 级
+      MYSQL_HOST: 127.0.0.1
+      MYSQL_PORT: '3306'
+      MYSQL_USER: root
+      MYSQL_PASSWORD: root
+      REDIS_HOST: 127.0.0.1
+      REDIS_PORT: '6379'
+
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -383,35 +425,12 @@ jobs:
       - name: 构建
         run: pnpm run build
 
-      - name: 启动服务（多 worker + 假微信入口 + 限流放宽）
+      - name: 启动服务
         shell: bash
         run: |
           set -e
-          # WEB_CONCURRENCY 来自 job 级 env（单一来源，后面断言分发数时也要用）
-          export WEB_CONCURRENCY
-          # proxy 模式：主进程监听并分发，多 worker 才真的并行（reuseport 在部分环境不可用）
-          export MP_PORT_SHARING=proxy
-          export LOG_LEVEL=warn
-
-          # 访问令牌 TTL 取配置下限 60 秒：verify-refresh 要**真的等它过期**
-          # （不是伪造 exp），所以这里不能更小 —— assertRequiredConfig 会拒绝 < 60。
-          export JWT_EXPIRE_SECONDS=60
-
-          # 这两个脚本要发大量请求，限流阈值必须放宽，否则会被 429 打断
-          export RATE_LIMIT_LOGIN_PER_MINUTE=200
-          export RATE_LIMIT_LOGIN_PER_HOUR=2000
-          export RATE_LIMIT_REFRESH_PER_MINUTE=200
-          export RATE_LIMIT_REFRESH_PER_HOUR=2000
-          export RATE_LIMIT_READ_PER_MINUTE=2000
-          export RATE_LIMIT_WRITE_PER_MINUTE=2000
-
-          # 假微信入口：端口固定 18081，脚本会自己在那里起 mock 服务
-          export WX_MINIAPP_APPID=wx-mock-appid
-          export WX_MINIAPP_SECRET=mock-secret
-          export WX_CODE2SESSION_URL=http://127.0.0.1:18081/jscode2session
-
-          export MYSQL_HOST=127.0.0.1 MYSQL_PORT=3306 MYSQL_USER=root MYSQL_PASSWORD=root
-          export REDIS_HOST=127.0.0.1 REDIS_PORT=6379
+          # 所有环境变量都来自 job 级 env（见本 job 顶部的长注释：
+          # 在步骤里 export 的变量**不会**留到下一步，必须放 job 级）。
 
           nohup node dist/index.js > /tmp/server.log 2>&1 &
           echo $! > /tmp/server.pid
@@ -478,6 +497,53 @@ jobs:
     name: 集成测试（限流）
     runs-on: ubuntu-latest
     timeout-minutes: 15
+
+    # ⚠️ 全部放 job 级 —— 原因见上面 integration-refresh 顶部的长注释：
+    #    GitHub Actions 每一步是**独立 shell**，在某一步 export 的变量不会留到下一步。
+    #
+    #    这里尤其关键的是 `RATELIMIT_PROBE_PATH`：第一版它写在"启动服务"步骤里，
+    #    于是**跑脚本那一步拿不到**，脚本退回默认的 `/api/course/list` →
+    #    CI 的空库没有业务表 → 返回 503 → 三条断言失败。
+    #    实测日志：`并发打 18 次 /api/course/list?pageSize=1 → {"429":6,"503":12}`
+    env:
+      WEB_CONCURRENCY: '4'
+      MP_PORT_SHARING: proxy
+      LOG_LEVEL: warn
+
+      # 阈值调小才能触发：脚本会先读 /health 上实际生效的阈值再断言，所以这里改多少它认多少。
+      # ⚠️ 配置校验要求 perHour >= perMinute，改这两个时要成对。
+      RATE_LIMIT_READ_PER_MINUTE: '12'
+      RATE_LIMIT_LOGIN_PER_MINUTE: '3'
+      RATE_LIMIT_LOGIN_PER_HOUR: '60'
+      RATE_LIMIT_WRITE_PER_MINUTE: '5'
+      RATE_LIMIT_REFRESH_PER_MINUTE: '5'
+      RATE_LIMIT_REFRESH_PER_HOUR: '60'
+
+      WX_MINIAPP_APPID: wx-mock-appid
+      WX_MINIAPP_SECRET: mock-secret
+      WX_CODE2SESSION_URL: http://127.0.0.1:18081/jscode2session
+
+      MYSQL_HOST: 127.0.0.1
+      MYSQL_PORT: '3306'
+      MYSQL_USER: root
+      MYSQL_PASSWORD: root
+      REDIS_HOST: 127.0.0.1
+      REDIS_PORT: '6379'
+
+      # ⚠️ 把"读接口"那一档的探测端点换成**不碰业务表**的那条。
+      #
+      #    原因：CI 只建了空库（`SELECT 1` 够用，但没有 tj_course.course 这类业务表），
+      #    而脚本默认的 /api/course/list 会查表 → 返回 **503** →
+      #    「放行数 == 阈值」「429 不是 500/503」这些断言必然失败。
+      #    那种失败的原因是**业务处理器没数据**，不是限流器行为不对
+      #    （限流器那侧 429 / Retry-After / 多 worker 共享计数全是对的）——
+      #    会把人往完全错误的方向引。
+      #
+      #    换端点**不改变这条用例在测什么**：`src/middleware/ratelimit.ts` 的
+      #    `classify()` 按**方法**分档（GET/HEAD/OPTIONS → 'read'），
+      #    所以任意 GET 都落在同一个 read 档上。
+      RATELIMIT_PROBE_PATH: /api/search/hot?limit=3
+
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -533,42 +599,13 @@ jobs:
       - name: 构建
         run: pnpm run build
 
-      - name: 启动服务（阈值调小，否则打不出 429）
+      - name: 启动服务
         shell: bash
         run: |
           set -e
-          export WEB_CONCURRENCY=4
-          export MP_PORT_SHARING=proxy
-          export LOG_LEVEL=warn
-
-          # 阈值调小才能触发：脚本会先读 /health 上实际生效的阈值再断言，所以这里改多少它认多少。
-          # ⚠️ 配置校验要求 perHour >= perMinute，改这两个时要成对。
-          export RATE_LIMIT_READ_PER_MINUTE=12
-          export RATE_LIMIT_LOGIN_PER_MINUTE=3
-          export RATE_LIMIT_LOGIN_PER_HOUR=60          export RATE_LIMIT_WRITE_PER_MINUTE=5
-          export RATE_LIMIT_REFRESH_PER_MINUTE=5
-          export RATE_LIMIT_REFRESH_PER_HOUR=60
-
-          export WX_MINIAPP_APPID=wx-mock-appid
-          export WX_MINIAPP_SECRET=mock-secret
-          export WX_CODE2SESSION_URL=http://127.0.0.1:18081/jscode2session
-
-          export MYSQL_HOST=127.0.0.1 MYSQL_PORT=3306 MYSQL_USER=root MYSQL_PASSWORD=root
-          export REDIS_HOST=127.0.0.1 REDIS_PORT=6379
-
-          # ⚠️ 把"读接口"那一档的探测端点换成**不碰业务表**的那条。
-          #
-          #    原因：CI 只建了空库（`SELECT 1` 够用，但没有 tj_course.course 这类业务表），
-          #    而脚本默认的 /api/course/list 会查表 → 返回 **503** →
-          #    「放行数 == 阈值」「429 不是 500/503」这些断言必然失败。
-          #    那种失败的原因是**业务处理器没数据**，不是限流器行为不对
-          #    （限流器那侧 429 / Retry-After / 多 worker 共享计数全是对的）——
-          #    会把人往完全错误的方向引。**这一条也是实跑才发现的。**
-          #
-          #    换端点**不改变这条用例在测什么**：`src/middleware/ratelimit.ts` 的
-          #    `classify()` 按**方法**分档（GET/HEAD/OPTIONS → 'read'），
-          #    所以任意 GET 都落在同一个 read 档上。
-          export RATELIMIT_PROBE_PATH='/api/search/hot?limit=3'
+          # 所有环境变量都来自 job 级 env（见本 job 顶部的说明）。
+          # ⚠️ 其中 RATELIMIT_PROBE_PATH 必须在这里也能被**脚本那一步**看到 ——
+          #    这正是从"步骤内 export"改成"job 级 env"的原因。
 
           nohup node dist/index.js > /tmp/server.log 2>&1 &
           echo $! > /tmp/server.pid
