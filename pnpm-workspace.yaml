@@ -1,5 +1,36 @@
 # pnpm 11 起，pnpm 设置不再从 package.json 的 "pnpm" 字段读取，必须放在本文件。
+
+# ---------------------------------------------------------------------------
+# typescript-native-bridge（TNB）：把类型检查器换成 Go 写的 tsgo
+# ---------------------------------------------------------------------------
+# `typescript` 的 **drop-in 替身** —— 对外保持经典 `typescript` 包的全部 API，
+# 内部把检查器换成 tsgo（Microsoft 用 Go 重写的 TypeScript 7 内核）。
+# 与用户端 `TJ_Project_Protal`、管理端 `TJ_Project_Admin` 用的是同一套做法，
+# 三端保持一致；用户端那边有完整的迁移说明见 `TJ_Project_Protal/docs/typescript-native-bridge.md`。
 #
+# 为什么**必须**两处一起改（只改一处会静默失效）：
+#   1. `overrides` —— 依赖树里**任何**位置的 `typescript` 都被替换掉。
+#      只改 package.json 的 devDependencies 是不够的：间接依赖仍会解析到官方包。
+#   2. `catalog` —— 有包用 `typescript: 'catalog:'` 引用时，只改 overrides 会让
+#      那些包仍然拿到官方 typescript（TNB 官方文档明确列了这个坑）。
+#
+# ⚠️ 版本号必须写**精确值**：`6.0.3-bridge.18.tsgo.7.0.2` 带 prerelease 段，
+#    **不吃 caret / tilde 范围**，写 `^6.0.3` 会匹配不到。
+#
+# 验证是否生效（三步，缺一不可）：
+#   node -e "console.log(require.resolve('typescript'))"   # 路径应指向 typescript-native-bridge
+#   pnpm run typecheck                                     # stderr 应出现 ▎ TNB ACTIVE 横幅
+#
+# 回滚：删掉下面 overrides 与 catalog 两处，再 `pnpm install`。**不需要改任何源码。**
+overrides:
+  'typescript': 'npm:typescript-native-bridge@6.0.3-bridge.18.tsgo.7.0.2'
+
+catalog:
+  typescript: npm:typescript-native-bridge@6.0.3-bridge.18.tsgo.7.0.2
+
+# ---------------------------------------------------------------------------
+# 供应链信任策略
+# ---------------------------------------------------------------------------
 # allowBuilds：pnpm 默认**不执行**依赖的 install/postinstall 脚本（供应链防护）。
 # esbuild（tsx 的底层依赖）必须在安装期落地平台二进制，否则 tsx 无法运行；
 # 不显式允许时 `pnpm install` 会以退出码 1 + ERR_PNPM_IGNORED_BUILDS 结束。
