@@ -21,7 +21,11 @@ node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"  
 # 依赖（MySQL 8 / Redis 7）。已有实例可跳过这一步
 docker compose -f ../TJ_Project_Api/docker/docker-compose.yaml up -d tj-mysql tj-redis
 
-node scripts/migrate.mjs      # 建本服务自己的表（只有 mp_account）
+# 建本服务自己的表（只加 mp_account，不改 Java 侧结构）
+# 前提：tj_user 等 5 个库要先存在，建库语句见 db/migrations/001_mp_tables.sql 头部注释
+# ⚠️ Windows 下 PowerShell 的 `<` 重定向会把 UTF-8 当 ANSI 读、中文会乱码入库，
+#    用 cmd 包一层，或改用 MySQL 客户端手动 source
+cmd /c "docker exec -i tj-mysql mysql -uroot -proot --default-character-set=utf8mb4 < db/migrations/001_mp_tables.sql"
 pnpm run build
 pnpm run start                # cluster 多进程启动
 ```
@@ -61,8 +65,9 @@ node scripts/verify-api.mjs        # 全链路冒烟（会真的读写库，结�
 | `reuseport` | 每个 worker 监听**同一个**端口，内核做负载均衡，**零转发开销** | Linux / macOS |
 | `proxy` | 每个 worker 监听 `127.0.0.1` 随机端口，主进程在对外端口做**轮询反向代理** | Windows（被迫） |
 
-**Windows 上必须用 `proxy`**，这不是配置问题而是平台限制，两条实测证据（复现脚本在
-`scripts/probe-reuseport.mjs`、`scripts/probe-cluster*.mjs`）：
+**Windows 上必须用 `proxy`**，这不是配置问题而是平台限制，两条实测证据
+（当时的复现脚本 `scripts/probe-*.mjs` 已随"移除脚本"删掉，结论保留 ——
+它们记录的是 libuv 与 `node:cluster` 的平台行为，不随脚本消失）：
 
 1. `listen({ port, reusePort: true })` → **ENOTSUP**。libuv 根本没在 Windows 上实现 `UV_TCP_REUSEPORT`。
 2. 退而用 `node:cluster` 的句柄共享：4 个 worker 全部 listen 成功（没有 `EADDRINUSE`），
@@ -239,8 +244,8 @@ src/
                     ratelimit.ts（Redis 计数限流：IP + 账号双维度 / 429 + Retry-After）
   utils/            jwt / client-ip / wxpay-sign / xml / http / errors / cast / logger / response / snowflake
 db/migrations/      本服务自己的建表脚本（只加表，不改 Java 侧结构）
-scripts/            migrate.mjs（迁移）+ verify-*.mjs（验收）+ probe-*.mjs（平台能力探测）
-                    lib/harness.mjs = 安全加固实测脚本的公共脚手架（断言/请求/假微信）
+scripts/            verify-*.mjs（验收：api / cluster / refresh / ratelimit）
+                    lib/harness.mjs = 验收脚本的公共脚手架（断言/请求/假微信）
 docs/               架构、接口、与 Java 的差异、为什么不做请求签名（含证书固定为何做不到）
 ```
 

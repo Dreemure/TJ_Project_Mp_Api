@@ -42,7 +42,8 @@ interface ListenCallbackServerInfo {
  * 等待服务**真正开始监听**，并返回真实监听端口。
  *
  * ── 为什么必须轮询，不能直接用回调参数 ──
- * 实测（scripts/probe-listen-callback.mjs）摸清了 @elysia/node 1.4.6 的行为：
+ * 实测摸清了 @elysia/node 1.4.6 的行为（当时的复现脚本 `scripts/probe-listen-callback.mjs`
+ * 已随"移除脚本"一并删掉，但结论保留 —— 它记录的是适配器行为，不随脚本消失）：
  *   1. `listen(options, callback)` 的 callback 是**同步**调用的 ——
  *      适配器刚构造完底层 server 就回调，此时 socket **还没绑定**，
  *      `address()` 返回 `null`；
