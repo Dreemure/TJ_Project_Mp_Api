@@ -27,7 +27,7 @@
     "@sinclair/typebox": "^0.34.41",
     "dotenv": "^16.4.7",
     "elysia": "1.4.30",
-    "exact-mirror": "^0.2.7",
+    "exact-mirror": "^1.2.6",
     "file-type": "^20.4.1",
     "ioredis": "^5.4.2",
     "mysql2": "^3.12.0",
