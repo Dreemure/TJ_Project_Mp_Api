@@ -1,9 +1,13 @@
-# tj-mp-server · 天机学堂小程序独立后端
+# tj-mp-api · 天机学堂小程序 BFF
 
-天机学堂**小程序端专用**的后端服务：**Elysia + Node.js + cluster 多进程**。
+天机学堂**小程序端专用 BFF**：**Elysia + Node.js**。
 
-它**不经过** Java 网关，**直连**共享的 MySQL / Redis，并**自己签发、自己验证** token。
-小程序 `TJ_Project_Mp` 直接打这个服务（上线后配 HTTPS 域名即可）。
+小程序只访问本服务。BFF 自己负责微信登录、短 TTL 会话、刷新轮换、限流和移动端展示模型；
+课程、搜索、学习、订单、支付、用户资料统一通过 Java 网关访问领域服务。BFF 不直接查询
+Java 的业务表。
+
+唯一保留的数据层写入是 `tj_user.mp_account`：Java 用户表没有 openid/unionid，纯微信用户
+必须由小程序身份域单独承载。Redis 只用于 BFF 刷新会话、access token 吊销名单和限流。
 
 > 为什么是这个形态、和 Java 侧的边界在哪 —— 见 [`docs/architecture.md`](docs/architecture.md) 与
 > [`docs/diff-vs-java.md`](docs/diff-vs-java.md)。接口清单见 [`docs/api.md`](docs/api.md)。
@@ -18,11 +22,13 @@ cp .env.example .env          # Windows: copy .env.example .env
 #  ⚠️ .env 里 JWT_SECRET 必填（至少 32 字符），留空服务会**拒绝启动**
 node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"   # 生成一个填进去
 
-# 依赖（MySQL 8 / Redis 7）。已有实例可跳过这一步
+# BFF 自身依赖（MySQL 8 / Redis 7）
 docker compose -f ../TJ_Project_Api/docker/docker-compose.yaml up -d tj-mysql tj-redis
 
-# 建本服务自己的表（只加 mp_account，不改 Java 侧结构）
-# 前提：tj_user 等 5 个库要先存在，建库语句见 db/migrations/001_mp_tables.sql 头部注释
+# 同时启动 Java 网关、auth/user/course/learning/trade/pay/search 服务。
+# BFF 的业务请求全部经 GATEWAY_BASE_URL 转发。
+
+# 建本服务自己的 mp_account 表（不改 Java 侧结构）
 # ⚠️ Windows 下 PowerShell 的 `<` 重定向会把 UTF-8 当 ANSI 读、中文会乱码入库，
 #    用 cmd 包一层，或改用 MySQL 客户端手动 source
 cmd /c "docker exec -i tj-mysql mysql -uroot -proot --default-character-set=utf8mb4 < db/migrations/001_mp_tables.sql"
@@ -34,10 +40,11 @@ pnpm run start                # cluster 多进程启动
 
 ```bash
 node scripts/verify-cluster.mjs    # 健康检查 + 多 worker 分发 + 错误路径（不需要登录）
-node scripts/verify-api.mjs        # 全链路冒烟（会真的读写库，结束后自动清理）
+pnpm run verify:openapi            # 校验 Apifox OpenAPI 文件
+# 全业务冒烟需要 Java 端完整启动，并挂载 auth 私钥供 BFF 签发短 TTL 下游 token。
 ```
 
-`scripts/verify-api.mjs` 需要数据库已就绪；`verify-cluster.mjs` 不需要。
+`verify-cluster.mjs` 不需要登录；全业务验证需要 Java 领域服务和网关同时就绪。
 
 ---
 
@@ -99,9 +106,14 @@ node scripts/verify-api.mjs        # 全链路冒烟（会真的读写库，结�
 | `MYSQL_*` | 否 | 默认 `root@127.0.0.1:3306`；`MYSQL_DB_*` 配分库名 |
 | `MYSQL_POOL_SIZE` / `MYSQL_CONNECT_TIMEOUT_MS` | 否 | 默认 `5` / `3000`。⚠️ **每个 worker 各持一个池**，worker 数 × 池大小 = 实际连接数 |
 | `REDIS_*` | 否 | 默认 `127.0.0.1:6379` 无密码 |
+| `GATEWAY_BASE_URL` | 否 | Java 网关地址，默认 `http://127.0.0.1:10010` |
+| `GATEWAY_JWT_PRIVATE_KEY_PATH` | **是** | auth-service 当前 RS256 私钥；BFF 只用于签发短 TTL 下游 token |
+| `GATEWAY_JWT_ISSUER` | 否 | 默认 `tj-auth`，必须与 Java auth 配置一致 |
+| `GATEWAY_TOKEN_TTL_SECONDS` | 否 | 下游 token TTL，默认 300 秒，前端不可见 |
 | `WX_MINIAPP_APPID` / `WX_MINIAPP_SECRET` | 否 | 不填**不影响启动**；打微信登录会得到"服务端未配置微信凭据"的明确 503 |
-| `WXPAY_*` | 否 | 同上，不填时 `POST /api/pay/prepay` 返回明确 503 并列出缺哪几项 |
 | `PAGE_SIZE_*` / `ORDER_PAY_TIMEOUT_MINUTES` / `MP_USER_AUTO_CREATE` | 否 | 业务阈值，都能在 `.env` 里调 |
+
+微信支付凭据只配置在 Java `tj-pay`。BFF 不持有 `WXPAY_API_KEY` 或商户证书。
 
 **为什么 `WX_MINIAPP_*` 不是必填**：服务必须能在"还没来得及配凭据"的情况下正常起来，
 并由 `/health` 区分"服务挂了"和"依赖/凭据没配"。把凭据做成必填会导致部署顺序被绑死。
@@ -165,7 +177,7 @@ node scripts/verify-api.mjs        # 全链路冒烟（会真的读写库，结�
 | 方法 | 路径 | 说明 |
 |:--|:--|:--|
 | GET | `/courses` | 关键词搜索（`key` 必填，`%`/`_` 已转义不会命中全表） |
-| GET | `/hot` | 热门词（Redis 周榜；Redis 挂了返回内置兜底词） |
+| GET | `/hot` | 热门词（由 BFF 经 Java 网关读取 tj-search 的热门课程） |
 
 > ⚠️ 当前的"搜索"是 `course.name LIKE`，**不是** Java 侧的 ES 全文检索。
 > 这是刻意的取舍（见 `docs/architecture.md`），不要误以为搜索已经做完了。
@@ -209,21 +221,20 @@ node scripts/verify-api.mjs        # 全链路冒烟（会真的读写库，结�
 
 ---
 
-## 五、与 Java 侧的边界
+## 五、BFF 与 Java 侧的边界
 
 | 维度 | 本服务（Elysia） | Java 侧（Spring Cloud） |
 |:--|:--|:--|
-| 小程序请求路径 | **直连本服务**，不经网关 | 网关 `StripPrefix=1` 后转发 |
-| token | **自己签发、自己验证**（HS256 + `JWT_ISSUER`） | Java 自己的一套（互不认可） |
+| 小程序请求路径 | **直连 BFF** | BFF 再经 Java 网关调用领域服务 |
+| 用户 token | BFF HS256 token（30 分钟 + refresh 轮换） | 网关 RS256 token |
+| 下游身份 | BFF 生成 5 分钟 RS256 token，前端不可见 | 网关验签后注入 `user-info` |
 | 封装的响应 | `{code,msg,data,requestId}` —— **刻意与 `R<T>` 一致** | `R<T>` 同形 |
-| 数据 | **直连共享 MySQL/Redis**，只读 Java 的表 | 自己的库表 |
-| 写的表 | **只有 `tj_user.mp_account`** + 业务表 `tj_learning.*` / `tj_trade.*` / `tj_pay.*` | 自己的全部表 |
-| 已有小程序登录/支付实现 | 本服务独立实现 | `tj-auth` 的 `POST /v2/accounts/wx/login`、`tj-pay` 等 **保留不动**（留作学习） |
+| 业务数据 | 通过网关调用 `tj-course/search/learning/trade/pay/user` | 各自领域服务拥有数据 |
+| 自有数据 | **仅 `tj_user.mp_account`** + Redis 会话/限流 state | 自己的业务表 |
+| 支付 | BFF 转发预下单、状态查询和 XML 回调 | `tj-pay` 负责商户密钥、验签、幂等与订单流转 |
 
-**要点**：两边的小程序接口是**各自独立**的，不是"一个主一个备"。
-Java 侧那套保留但没有被本服务调用，也没有被删除 —— 用户明确要求留着学习。
-两边的 `out_trade_no` 命名空间分开（各自雪花 id），所以同时跑不会互相抢单；
-但**同一个业务订单不要两边都发起支付**。
+**要点**：MP 的表结构、路径和响应仍由 BFF 稳定输出，但业务事实只由 Java 领域服务写。
+BFF 不直接更新 `tj_learning`、`tj_trade`、`tj_pay` 或 `tj_course`。
 
 详见 [`docs/diff-vs-java.md`](docs/diff-vs-java.md)。
 
@@ -238,7 +249,8 @@ src/
   app.ts            Elysia 装配（插件 + 路由），不碰数据库、不做启动校验
   config/env.ts     全项目**唯一**读 process.env 的地方 + 启动期校验
   routes/           薄路由：只用 TypeBox 校验入参 + 调 service + 包信封
-  services/         业务规则（唯一能改业务的地方）
+  bff/              移动端聚合与模型转换，全部调用 Java 网关
+  services/         小程序账号、刷新会话、微信登录、网关 token 与 HTTP 客户端
   db/               mysql.ts（连接池 + 参数化助手）/ redis.ts（快速失败 + 降级）
   middleware/       auth.ts（登录态）/ context.ts（requestId + reply）/ errors.ts（全局错误）
                     ratelimit.ts（Redis 计数限流：IP + 账号双维度 / 429 + Retry-After）
@@ -247,15 +259,36 @@ db/migrations/      本服务自己的建表脚本（只加表，不改 Java 侧
 scripts/            verify-*.mjs（验收：api / cluster / refresh / ratelimit）
                     lib/harness.mjs = 验收脚本的公共脚手架（断言/请求/假微信）
 docs/               架构、接口、与 Java 的差异、为什么不做请求签名（含证书固定为何做不到）
+openapi/            Apifox 可直接导入的 OpenAPI 3.0.3 文件
 ```
 
-## 七、验收门禁
+## 七、Apifox / OpenAPI
+
+生成并校验：
+
+```powershell
+pnpm run openapi
+pnpm run verify:openapi
+```
+
+导入文件：
+
+```text
+TJ_Project_Mp_Api/openapi/mp-api.openapi.json
+```
+
+在 Apifox 中选择“导入 → OpenAPI/Swagger”，鉴权方式选择 Bearer Token。接口文件包含
+33 个操作与完整核心模型。
+
+## 八、验收门禁
 
 ```bash
 pnpm run typecheck                 # 必须 0 错误
 pnpm run build                     # 必须通过
+pnpm run verify:openapi            # OpenAPI 可解析、operationId 唯一
+pnpm run verify:gateway-token      # RS256、issuer、claims 与雪花 userId 精度
 node scripts/verify-cluster.mjs    # 多 worker 分发 + 错误路径（不需要依赖）
-node scripts/verify-api.mjs        # 全链路冒烟 86 项断言（需要 MySQL/Redis + 已迁移）
+# 全业务冒烟需要 Java 服务、网关、MySQL、Redis 和 auth 私钥同时就绪。
 ```
 
 安全加固的两组专项实测（都需要服务端已启动，用法写在各自文件头）：
@@ -274,5 +307,5 @@ node scripts/verify-ratelimit.mjs http://127.0.0.1:8080            # 第 1~3 节
 #   docker stop <redis> ; node scripts/verify-ratelimit.mjs --only=4 ; docker start <redis>
 ```
 
-`verify-api.mjs` 会真的写库（用固定测试账号 `999999999999999999`，结束后连自己建的行一起删干净）；
-`verify-refresh.mjs` 会写一行 mock 账号（`openid=mock-openid-verify-refresh`）并在结束时删除。
+`verify-refresh.mjs` 会写一行 mock `mp_account`（`openid=mock-openid-verify-refresh`）并在结束时删除。
+业务课程/订单/支付数据由 Java 端集成测试负责，BFF 不再直接写这些表。

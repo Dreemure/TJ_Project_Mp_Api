@@ -25,8 +25,9 @@ import { pingRedis, redisTarget } from '../db/redis.js';
 import { contextPlugin } from '../middleware/context.js';
 import { describeRateLimit } from '../middleware/ratelimit.js';
 import { checkAccountTable } from '../services/auth.service.js';
-import { payReadiness } from '../services/pay.service.js';
-import { searchBackend } from '../services/search.service.js';
+import { payReadiness } from '../bff/pay.js';
+import { searchBackend } from '../bff/search.js';
+import { gatewayReadiness } from '../services/gateway.service.js';
 import { snowflakeIdentity } from '../utils/snowflake.js';
 import { isWxConfigured } from '../config/env.js';
 
@@ -44,6 +45,7 @@ interface HealthReport {
   checks: {
     mysql: DependencyHealth;
     redis: DependencyHealth;
+    gateway: { ok: boolean; url: string; error?: string };
     /** 我们自己的表是否已建好（迁移跑了没） */
     migrations: { ok: boolean; error?: string };
   };
@@ -68,12 +70,17 @@ interface HealthReport {
 async function buildReport(): Promise<HealthReport> {
   // 三个检查并发跑：串行的话 MySQL 连接超时 3s + Redis 3s = 6s，
   // 探针的超时时间通常比这还短，会误判成"服务挂了"
-  const [mysql, redis, migrations] = await Promise.all([pingMysql('course'), pingRedis(), checkAccountTable()]);
+  const [mysql, redis, migrations, gateway] = await Promise.all([
+    pingMysql('user'),
+    pingRedis(),
+    checkAccountTable(),
+    gatewayReadiness(),
+  ]);
 
-  // MySQL 是关键依赖：课程/订单/账号全在它上面
-  const criticalDown = !mysql.ok;
+  // BFF 自身仍依赖 MySQL(账号/迁移)、Redis(会话/限流) 与 Java 网关。
+  const criticalDown = !mysql.ok || !redis.ok || !gateway.ok;
   // Redis 与"迁移未跑"属于退化：服务能响应，部分功能不可用
-  const degraded = !redis.ok || !migrations.ok;
+  const degraded = !migrations.ok;
 
   return {
     status: criticalDown ? 'down' : degraded ? 'degraded' : 'ok',
@@ -82,7 +89,7 @@ async function buildReport(): Promise<HealthReport> {
     uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
     node: process.version,
     portSharing: process.env.MP_ACTIVE_PORT_SHARING ?? env.portSharing,
-    checks: { mysql, redis, migrations },
+    checks: { mysql, redis, gateway, migrations },
     features: {
       wxLogin: isWxConfigured(),
       wxPay: payReadiness(),
@@ -127,12 +134,26 @@ export const healthRoutes = new Elysia({ tags: ['运维'] })
   .get(
     '/health/ready',
     async ({ set, reply }) => {
-      const [mysql, redis] = await Promise.all([pingMysql('course'), pingRedis()]);
-      if (!mysql.ok || !redis.ok) {
+      const [mysql, redis, gateway] = await Promise.all([
+        pingMysql('user'),
+        pingRedis(),
+        gatewayReadiness(),
+      ]);
+      if (!mysql.ok || !redis.ok || !gateway.ok) {
         set.status = 503;
         // 信封的 code 必须跟着状态码走：HTTP 503 + code:200 会让
         // "只看 body 不看状态码"的探针误判成健康（实测踩过）。
-        return reply({ ready: false, pid: process.pid, mysql: mysql.ok, redis: redis.ok }, 503, '依赖不可用，实例未就绪');
+        return reply(
+          {
+            ready: false,
+            pid: process.pid,
+            mysql: mysql.ok,
+            redis: redis.ok,
+            gateway: gateway.ok,
+          },
+          503,
+          '依赖不可用，实例未就绪',
+        );
       }
       return reply({ ready: true, pid: process.pid });
     },

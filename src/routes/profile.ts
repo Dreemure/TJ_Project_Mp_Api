@@ -9,7 +9,7 @@
 import { Elysia, t } from 'elysia';
 import { contextPlugin } from '../middleware/context.js';
 import { authGuard } from '../middleware/auth.js';
-import { getProfile, missingProfileFields, updateProfile } from '../services/profile.service.js';
+import { getProfile, missingProfileFields, updateProfile } from '../bff/profile.js';
 
 export const profileRoutes = new Elysia({ prefix: '/api/profile', tags: ['个人资料'] })
   .use(contextPlugin)

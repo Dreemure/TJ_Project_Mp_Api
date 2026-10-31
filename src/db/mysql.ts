@@ -29,15 +29,14 @@ import { env } from '../config/env.js';
 import { AppError, toDependencyError } from '../utils/errors.js';
 import { logger } from '../utils/logger.js';
 
-/** 只允许访问这几个库 —— 类型上就是封闭集合，杜绝库名注入 */
-export type DbName = 'user' | 'course' | 'learning' | 'trade' | 'pay';
+/**
+ * BFF 只允许访问小程序身份库（物理库名为 tj_user）。
+ * 课程/学习/交易/支付的库名不在类型里，防止后续代码重新绕过领域服务。
+ */
+export type DbName = 'user';
 
 const DBS: Record<DbName, string> = {
   user: env.mysql.database.user,
-  course: env.mysql.database.course,
-  learning: env.mysql.database.learning,
-  trade: env.mysql.database.trade,
-  pay: env.mysql.database.pay,
 };
 
 /** 运行期再兜一层：万一有人从环境变量塞进了带反引号的库名 */
@@ -240,7 +239,7 @@ export interface DependencyHealth {
  * ⚠️ 不要在这里跑 `SHOW TABLES` 之类：健康检查会被探针高频调用，
  * 顺带做的任何"顺手检查"都会变成数据库的固定负载。
  */
-export async function pingMysql(db: DbName = 'course'): Promise<DependencyHealth> {
+export async function pingMysql(db: DbName = 'user'): Promise<DependencyHealth> {
   const started = Date.now();
   try {
     await getPool(db).query('SELECT 1 AS ok');

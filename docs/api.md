@@ -1,4 +1,8 @@
-# 接口清单
+# MP BFF 接口清单
+
+> 机器可读契约以 [`../openapi/mp-api.openapi.json`](../openapi/mp-api.openapi.json) 为准，
+> 可直接导入 Apifox。课程、搜索、学习、订单、支付和用户资料均经 Java 网关访问；
+> BFF 只保留 `mp_account`、刷新会话与限流状态。
 
 > 基准地址：`http://127.0.0.1:8080`（`PORT` 可配）。
 > 本文只写**会给小程序端用**的部分；运维端点也列在最后。
@@ -431,11 +435,11 @@ progressPercent, latestSectionId, latestLearnTime, expireTime, expired }`。
 **无需登录**（小程序要在登录前就提示"支付不可用"）。
 
 ```json
-{ "configured": false, "missing": ["WXPAY_APPID","WXPAY_MCH_ID","WXPAY_API_KEY"],
-  "signType": "MD5", "notifyUrlConfigured": false }
+{ "configured": true, "missing": [],
+  "signType": "upstream-java", "notifyUrlConfigured": true }
 ```
 
-只列**缺哪几个环境变量名**，不含任何密钥内容。
+支付凭据由 Java `tj-pay` 管理，BFF 不持有商户 API 密钥。
 
 ### POST `/prepay` 🔒
 

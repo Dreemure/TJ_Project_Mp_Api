@@ -7,7 +7,7 @@ import { Elysia, t } from 'elysia';
 import { contextPlugin } from '../middleware/context.js';
 import { env } from '../config/env.js';
 import { authGuard } from '../middleware/auth.js';
-import { courseProgress, myCourses, reportProgress } from '../services/learning.service.js';
+import { courseProgress, myCourses, reportProgress } from '../bff/learning.js';
 
 export const learningRoutes = new Elysia({ prefix: '/api/learning', tags: ['学习'] })
   .use(contextPlugin)

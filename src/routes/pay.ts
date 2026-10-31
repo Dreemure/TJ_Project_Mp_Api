@@ -14,11 +14,10 @@
  * 而报错信息只会是"签名校验失败"，极难定位。**不要给它加 body schema。**
  */
 import { Elysia, t } from 'elysia';
-import { env } from '../config/env.js';
 import { contextPlugin } from '../middleware/context.js';
 import { authGuard } from '../middleware/auth.js';
 import { logger } from '../utils/logger.js';
-import { createPrepay, handleNotify, payReadiness, queryPayStatus } from '../services/pay.service.js';
+import { createPrepay, handleNotify, payReadiness, queryPayStatus } from '../bff/pay.js';
 
 /** 回调路由：独立实例，不挂 authGuard（微信不可能带我们的 token） */
 export const payNotifyRoutes = new Elysia({ prefix: '/api/pay', tags: ['支付'] }).post(
@@ -80,17 +79,12 @@ export const payRoutes = new Elysia({ prefix: '/api/pay', tags: ['支付'] })
   .use(authGuard)
   .post(
     '/prepay',
-    async ({ body, account, userId, server, request, reply }) => {
-      // spbill_create_ip 的取值优先级：显式配置 > 客户端 socket 地址。
-      // 走主进程代理（proxy 模式）时 socket 地址是内网回环地址，
-      // 所以生产部署应该显式配 WXPAY_SPBILL_CREATE_IP（见 .env.example）。
-      const clientIp = env.wxpay.spbillCreateIp || server?.requestIP?.(request)?.address || '127.0.0.1';
+    async ({ body, account, userId, reply }) => {
       const result = await createPrepay({
         userId,
         orderId: body.orderId,
         // 小程序支付必须要 openid；手机号登录的账号没有 openid，由 service 给出明确提示
         openid: account.openid,
-        clientIp,
       });
       return reply(result);
     },

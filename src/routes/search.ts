@@ -8,14 +8,14 @@ import { Elysia, t } from 'elysia';
 import { contextPlugin } from '../middleware/context.js';
 import { env } from '../config/env.js';
 import { optionalAuth } from '../middleware/auth.js';
-import { hotKeywordScores, hotKeywords, searchCourses } from '../services/search.service.js';
+import { hotKeywordScores, hotKeywords, searchCourses } from '../bff/search.js';
 
 export const searchRoutes = new Elysia({ prefix: '/api/search', tags: ['搜索'] })
   .use(contextPlugin)
   .use(optionalAuth)
   .get(
     '/courses',
-    async ({ query, reply }) =>
+    async ({ query, userId, reply }) =>
       reply(
         await searchCourses({
           key: query.key,
@@ -23,6 +23,7 @@ export const searchRoutes = new Elysia({ prefix: '/api/search', tags: ['搜索']
           sort: query.sort,
           pageNo: query.pageNo,
           pageSize: query.pageSize,
+          userId: userId ?? undefined,
         })
       ),
     {

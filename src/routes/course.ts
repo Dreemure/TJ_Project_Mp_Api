@@ -8,7 +8,7 @@ import { Elysia, t } from 'elysia';
 import { contextPlugin } from '../middleware/context.js';
 import { env } from '../config/env.js';
 import { optionalAuth } from '../middleware/auth.js';
-import { categoryTree, getCourseDetail, listCategories, listCourses, recommendCourses } from '../services/course.service.js';
+import { categoryTree, getCourseDetail, listCategories, listCourses, recommendCourses } from '../bff/course.js';
 import { AppError } from '../utils/errors.js';
 
 /** 分页参数 schema，多处复用（pageSize 上限由 env 控制，见 paging()） */
@@ -87,12 +87,18 @@ export const courseRoutes = new Elysia({ prefix: '/api/course', tags: ['课程']
   })
   .get(
     '/recommend/:kind',
-    async ({ params, query, reply }) => {
+    async ({ params, query, userId, reply }) => {
       const kinds = ['best', 'new', 'free'] as const;
       if (!kinds.includes(params.kind as (typeof kinds)[number])) {
         throw AppError.badRequest(`不支持的推荐类型 "${params.kind}"，可选：${kinds.join(' / ')}`);
       }
-      return reply(await recommendCourses(params.kind as (typeof kinds)[number], query.limit ?? 6));
+      return reply(
+        await recommendCourses(
+          params.kind as (typeof kinds)[number],
+          query.limit ?? 6,
+          userId ?? undefined,
+        ),
+      );
     },
     {
       params: t.Object({ kind: t.String({ minLength: 1, maxLength: 16 }) }),

@@ -32,6 +32,7 @@ import { logger } from '../utils/logger.js';
 import { nextId } from '../utils/snowflake.js';
 import { toId, toIdOrNull, toNumber, toStr } from '../utils/cast.js';
 import { exchangeCode, exchangePhoneNumber } from './wechat.service.js';
+import { gatewayRequest } from './gateway.service.js';
 import { maskPhone, maskSecret } from '../utils/redact.js';
 import {
   issueRefreshChain,
@@ -156,12 +157,17 @@ async function findAccountByPhone(phone: string): Promise<MpAccountRow | null> {
  * 必须限定 `type = 2`（普通学员），否则会把一个员工账号当成学员关联过来。
  */
 async function findLegacyStudentId(phone: string): Promise<string | null> {
-  const row = await queryOne<RowDataPacket>(
-    'user',
-    'SELECT id FROM `user` WHERE cell_phone = ? AND type = 2 AND status = 1 LIMIT 1',
-    [phone]
-  );
-  return row ? toId(row.id) : null;
+  try {
+    const id = await gatewayRequest<string | number>('/user/v2/users/ids', {
+      userId: env.gateway.anonymousUserId,
+      query: { phone },
+    });
+    return id === null || id === undefined || `${id}` === '' ? null : String(id);
+  } catch (e) {
+    // 未注册手机号是正常分支；Java 用户服务用 400 表示“不存在”。
+    logger.debug('未找到可关联的 Java 学员账号', { phone: maskPhone(phone) });
+    return null;
+  }
 }
 
 interface CreateAccountInput {

@@ -7,7 +7,7 @@ import { Elysia, t } from 'elysia';
 import { contextPlugin } from '../middleware/context.js';
 import { env } from '../config/env.js';
 import { authGuard } from '../middleware/auth.js';
-import { closeOrder, createOrder, getOrder, listOrders } from '../services/order.service.js';
+import { closeOrder, createOrder, getOrder, listOrders } from '../bff/order.js';
 
 export const orderRoutes = new Elysia({ prefix: '/api/order', tags: ['订单'] })
   .use(contextPlugin)

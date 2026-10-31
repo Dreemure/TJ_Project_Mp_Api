@@ -90,10 +90,6 @@ export const env = {
     password: str('MYSQL_PASSWORD', ''),
     database: {
       user: str('MYSQL_DB_USER', 'tj_user'),
-      course: str('MYSQL_DB_COURSE', 'tj_course'),
-      learning: str('MYSQL_DB_LEARNING', 'tj_learning'),
-      trade: str('MYSQL_DB_TRADE', 'tj_trade'),
-      pay: str('MYSQL_DB_PAY', 'tj_pay'),
     },
     poolSize: int('MYSQL_POOL_SIZE', 5),
     connectTimeoutMs: int('MYSQL_CONNECT_TIMEOUT_MS', 3000),
@@ -104,6 +100,25 @@ export const env = {
     port: int('REDIS_PORT', 6379),
     password: str('REDIS_PASSWORD', ''),
     db: int('REDIS_DB', 0),
+  },
+
+  /**
+   * MP API 作为 BFF 调用 Java 网关时的配置。
+   * privateKeyPath 在 K8s 中由 Secret 挂载，不能通过环境变量直接塞入私钥。
+   */
+  gateway: {
+    baseUrl: str('GATEWAY_BASE_URL', 'http://127.0.0.1:10010'),
+    privateKeyPath: str(
+      'GATEWAY_JWT_PRIVATE_KEY_PATH',
+      '../tj-auth/src/main/resources/keys/private_key.pem',
+    ),
+    issuer: str('GATEWAY_JWT_ISSUER', 'tj-auth'),
+    tokenTtlSeconds: int('GATEWAY_TOKEN_TTL_SECONDS', 300),
+    timeoutMs: int('GATEWAY_TIMEOUT_MS', 8000),
+    roleId: int('GATEWAY_ROLE_ID', 2),
+    roleName: str('GATEWAY_ROLE_NAME', 'student'),
+    /** 公开课程/搜索接口的 BFF 系统身份；0 表示匿名，不读写个人数据。 */
+    anonymousUserId: str('GATEWAY_ANONYMOUS_USER_ID', '0'),
   },
 
   auth: {
@@ -171,16 +186,6 @@ export const env = {
     code2SessionUrl: str('WX_CODE2SESSION_URL', 'https://api.weixin.qq.com/sns/jscode2session'),
   },
 
-  wxpay: {
-    appid: str('WXPAY_APPID'),
-    mchId: str('WXPAY_MCH_ID'),
-    apiKey: str('WXPAY_API_KEY'),
-    notifyUrl: str('WXPAY_NOTIFY_URL'),
-    spbillCreateIp: str('WXPAY_SPBILL_CREATE_IP'),
-    signType: str('WXPAY_SIGN_TYPE', 'MD5').toUpperCase(),
-    unifiedOrderUrl: str('WXPAY_UNIFIEDORDER_URL', 'https://api.mch.weixin.qq.com/pay/unifiedorder'),
-  },
-
   // ⚠️ 这里曾经有 `sign: { enforce, toleranceSeconds, nonceTtlSeconds }` 三个开关，
   //    服务于 ES256 请求签名。已随"小程序端不做请求签名"的决策一并删除 ——
   //    留着会让人以为"把开关打开就能有防护"，那是错的（论证见
@@ -199,9 +204,9 @@ export function isWxConfigured(): boolean {
   return env.wx.appid !== '' && env.wx.secret !== '';
 }
 
-/** 微信支付凭据是否齐备 —— V2 只需要 API 密钥，不需要证书 */
+/** 支付能力由 Java tj-pay 提供，BFF 不再持有商户密钥。 */
 export function isWxPayConfigured(): boolean {
-  return env.wxpay.appid !== '' && env.wxpay.mchId !== '' && env.wxpay.apiKey !== '';
+  return true;
 }
 
 /**
@@ -240,14 +245,19 @@ export function assertRequiredConfig(): void {
     problems.push(`MYSQL_POOL_SIZE 必须在 1~100 之间，当前值为 ${env.mysql.poolSize}`);
   }
 
+  if (env.gateway.tokenTtlSeconds < 60 || env.gateway.tokenTtlSeconds > 1800) {
+    problems.push(
+      `GATEWAY_TOKEN_TTL_SECONDS 必须在 60~1800 之间，当前值为 ${env.gateway.tokenTtlSeconds}`,
+    );
+  }
+  if (env.gateway.timeoutMs < 500 || env.gateway.timeoutMs > 60000) {
+    problems.push(`GATEWAY_TIMEOUT_MS 必须在 500~60000 之间，当前值为 ${env.gateway.timeoutMs}`);
+  }
+
   if (env.business.pageSizeMax < env.business.pageSizeDefault) {
     problems.push(
       `PAGE_SIZE_MAX(${env.business.pageSizeMax}) 不能小于 PAGE_SIZE_DEFAULT(${env.business.pageSizeDefault})`
     );
-  }
-
-  if (!['MD5', 'HMAC-SHA256'].includes(env.wxpay.signType)) {
-    problems.push(`WXPAY_SIGN_TYPE 只能是 MD5 或 HMAC-SHA256，当前值为 "${env.wxpay.signType}"`);
   }
 
   // ── token TTL：这三条都是"配错了不会报错、但安全语义已经变了"的典型 ──
@@ -326,6 +336,7 @@ export function describeConfig(): Record<string, unknown> {
     portSharing: env.portSharing,
     mysql: `${env.mysql.user}@${env.mysql.host}:${env.mysql.port} pool=${env.mysql.poolSize}`,
     redis: `${env.redis.host}:${env.redis.port}/${env.redis.db}`,
+    gateway: `${env.gateway.baseUrl} (issuer=${env.gateway.issuer})`,
     jwtSecret: mask(env.auth.jwtSecret),
     token: `access=${env.auth.expireSeconds}s refresh=${env.auth.refreshExpireSeconds}s`,
     rateLimit: env.ratelimit.enabled
@@ -333,7 +344,7 @@ export function describeConfig(): Record<string, unknown> {
         `${env.ratelimit.login.perHour}/h read=${env.ratelimit.read.perMinute}/min write=${env.ratelimit.write.perMinute}/min`
       : 'off',
     wx: `appid=${env.wx.appid === '' ? '(未配置)' : mask(env.wx.appid)} secret=${mask(env.wx.secret)}`,
-    wxpay: `mchId=${env.wxpay.mchId === '' ? '(未配置)' : mask(env.wxpay.mchId)} apiKey=${mask(env.wxpay.apiKey)}`,
+    wxpay: 'delegated-to-java-pay',
     userAutoCreate: env.business.userAutoCreate,
   };
 }
