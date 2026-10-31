@@ -475,7 +475,7 @@ progressPercent, latestSectionId, latestLearnTime, expireTime, expired }`。
 | 方法 | 路径 | 说明 |
 |:--|:--|:--|
 | GET | `/` | 服务说明（含当前 worker pid、端口共享形态） |
-| GET | `/health` | 综合健康：`status` = `ok`/`degraded`/`down`，**含处理该请求的 worker pid**、MySQL/Redis/迁移检查、功能开关 |
+| GET | `/health` | 综合健康：`status` = `ok`/`degraded`/`down`，**含处理该请求的 worker pid**、MySQL/Redis/Java 网关/迁移检查、功能开关 |
 | GET | `/health/live` | 存活探针（不碰依赖），`{ alive: true, pid }` |
 | GET | `/health/ready` | 就绪探针，依赖不可用 → **HTTP 503** |
 | GET | `/version` | `{ name, pid, node, env }` |

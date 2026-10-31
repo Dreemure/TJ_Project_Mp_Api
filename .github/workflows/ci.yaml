@@ -19,6 +19,9 @@
 #   5. 集成测试拆成**两个 job**：`verify-refresh` 需要宽松的限流阈值，
 #      `verify-ratelimit` 需要收紧的阈值（要能打出 429），两者**互相冲突**，
 #      所以各自起一个服务实例，互不干扰。
+#      两个 job 都启动 `scripts/mock-gateway.mjs`：BFF 把 Java 网关作为 critical
+#      readiness 依赖，但本仓库 CI 不 checkout Spring Cloud 主仓库。mock 只实现
+#      `/actuator/health`，其它路径返回 404，不伪造课程/订单/支付成功。
 #   6. 依赖审计**不阻断**：上游刚爆出的漏洞会让 `pnpm audit` 变红，与本次改动无关。
 #
 # ── ⚠️ CI 跑不到的（如实说明，不要假装覆盖了）────────────────────────────────
@@ -335,6 +338,7 @@ jobs:
       MYSQL_PASSWORD: root
       REDIS_HOST: 127.0.0.1
       REDIS_PORT: '6379'
+      GATEWAY_BASE_URL: http://127.0.0.1:10010
 
     steps:
       - name: 检出代码
@@ -431,6 +435,25 @@ jobs:
       - name: 构建
         run: pnpm run build
 
+      - name: 启动 Java 网关健康契约 mock
+        shell: bash
+        run: |
+          set -e
+          nohup node scripts/mock-gateway.mjs > /tmp/mock-gateway.log 2>&1 &
+          echo $! > /tmp/mock-gateway.pid
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:10010/actuator/health >/dev/null 2>&1; then
+              echo "✅ Java 网关健康契约 mock 已就绪（${i}s）"
+              break
+            fi
+            if [ "$i" = "30" ]; then
+              echo "::error::Java 网关健康契约 mock 未能启动"
+              cat /tmp/mock-gateway.log
+              exit 1
+            fi
+            sleep 1
+          done
+
       - name: 启动服务
         shell: bash
         run: |
@@ -486,6 +509,7 @@ jobs:
         shell: bash
         run: |
           echo "--- server.log ---"; cat /tmp/server.log || true
+          echo "--- mock-gateway.log ---"; cat /tmp/mock-gateway.log || true
           echo "--- mysql ---"; docker logs ci-mysql --tail 100 || true
 
       - name: 清理
@@ -493,6 +517,7 @@ jobs:
         shell: bash
         run: |
           if [ -f /tmp/server.pid ]; then kill "$(cat /tmp/server.pid)" 2>/dev/null || true; fi
+          if [ -f /tmp/mock-gateway.pid ]; then kill "$(cat /tmp/mock-gateway.pid)" 2>/dev/null || true; fi
           docker rm -f -v ci-mysql ci-redis || true
 
   # ===========================================================================
@@ -535,6 +560,7 @@ jobs:
       MYSQL_PASSWORD: root
       REDIS_HOST: 127.0.0.1
       REDIS_PORT: '6379'
+      GATEWAY_BASE_URL: http://127.0.0.1:10010
 
       # ⚠️ 把"读接口"那一档的探测端点换成**不碰业务表**的那条。
       #
@@ -605,6 +631,25 @@ jobs:
       - name: 构建
         run: pnpm run build
 
+      - name: 启动 Java 网关健康契约 mock
+        shell: bash
+        run: |
+          set -e
+          nohup node scripts/mock-gateway.mjs > /tmp/mock-gateway.log 2>&1 &
+          echo $! > /tmp/mock-gateway.pid
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:10010/actuator/health >/dev/null 2>&1; then
+              echo "✅ Java 网关健康契约 mock 已就绪（${i}s）"
+              break
+            fi
+            if [ "$i" = "30" ]; then
+              echo "::error::Java 网关健康契约 mock 未能启动"
+              cat /tmp/mock-gateway.log
+              exit 1
+            fi
+            sleep 1
+          done
+
       - name: 启动服务
         shell: bash
         run: |
@@ -629,6 +674,7 @@ jobs:
         shell: bash
         run: |
           echo "--- server.log ---"; cat /tmp/server.log || true
+          echo "--- mock-gateway.log ---"; cat /tmp/mock-gateway.log || true
           echo "--- redis keys ---"; docker exec ci-redis redis-cli --scan --pattern 'mp:*' | head -50 || true
 
       - name: 清理
@@ -636,6 +682,7 @@ jobs:
         shell: bash
         run: |
           if [ -f /tmp/server.pid ]; then kill "$(cat /tmp/server.pid)" 2>/dev/null || true; fi
+          if [ -f /tmp/mock-gateway.pid ]; then kill "$(cat /tmp/mock-gateway.pid)" 2>/dev/null || true; fi
           docker rm -f -v ci-mysql ci-redis || true
 
   # ===========================================================================

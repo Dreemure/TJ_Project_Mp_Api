@@ -18,6 +18,7 @@
     "openapi": "node scripts/generate-openapi.mjs",
     "verify:openapi": "node scripts/verify-openapi.mjs",
     "verify:gateway-token": "node scripts/verify-gateway-token.mjs",
+    "mock:gateway": "node scripts/mock-gateway.mjs",
     "verify:cluster": "node scripts/verify-cluster.mjs",
     "verify:refresh": "node scripts/verify-refresh.mjs",
     "verify:ratelimit": "node scripts/verify-ratelimit.mjs"

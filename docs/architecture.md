@@ -98,7 +98,10 @@ openapi/                     Apifox 导入文件
 
 ## 6. 稳定性
 
-- Java 网关不可用时，`/health/ready` 返回 503，BFF 不被标记为可接流量。
+- Java 网关是不可用的关键依赖时，`/health` 报告 `status=down`，
+  `/health/ready` 返回 503，BFF 不被标记为可接流量。
+- CI 不启动完整 Java 仓库；集成 job 只用 `scripts/mock-gateway.mjs` 验证
+  `/actuator/health` 契约，详见 [`ci.md`](ci.md)。
 - `livenessProbe` 使用 `/health/live`，不会因为 Java 或数据库短暂抖动重启进程。
 - 支付回调保留原始 XML，不做 JSON 解析，直接转发给 `tj-pay`。
 - 上游错误消息可透传为 4xx；5xx 转换为 BFF 的依赖不可用错误。

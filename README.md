@@ -257,6 +257,7 @@ src/
   utils/            jwt / client-ip / wxpay-sign / xml / http / errors / cast / logger / response / snowflake
 db/migrations/      本服务自己的建表脚本（只加表，不改 Java 侧结构）
 scripts/            verify-*.mjs（验收：api / cluster / refresh / ratelimit）
+                    mock-gateway.mjs = CI 用的 Java /actuator/health 契约 mock
                     lib/harness.mjs = 验收脚本的公共脚手架（断言/请求/假微信）
 docs/               架构、接口、与 Java 的差异、为什么不做请求签名（含证书固定为何做不到）
 openapi/            Apifox 可直接导入的 OpenAPI 3.0.3 文件
@@ -290,6 +291,11 @@ pnpm run verify:gateway-token      # RS256、issuer、claims 与雪花 userId �
 node scripts/verify-cluster.mjs    # 多 worker 分发 + 错误路径（不需要依赖）
 # 全业务冒烟需要 Java 服务、网关、MySQL、Redis 和 auth 私钥同时就绪。
 ```
+
+GitHub Actions 的 refresh 与限流 job 会启动
+`scripts/mock-gateway.mjs`，只实现 Java 网关 `/actuator/health`。
+这样 CI 不需要跨仓库启动完整 Spring Cloud，同时仍会真实执行 BFF 的
+关键依赖判断。详细说明见 [`docs/ci.md`](docs/ci.md)。
 
 安全加固的两组专项实测（都需要服务端已启动，用法写在各自文件头）：
 
