@@ -160,7 +160,7 @@ export function isRedisReady(): boolean {
  * 带"连不上就返回降级值"语义的读取。
  *
  * 为什么需要它：热门搜索词这类**非关键**数据，Redis 挂了应该返回一个
- * 兜底列表而不是 500；token 吊销检查同理（见 auth.service 里 fail-open 的取舍）。
+ * 兜底列表而不是 500；token 吊销检查同理（见 auth.service 里 故障时放行 的取舍）。
  * 反之，任何"Redis 不可用就必须显式失败"的新功能，都应该直接用 `getRedis()`，
  * 不要用这个函数 —— 让调用方明确选择语义，而不是被默认值误导。
  */

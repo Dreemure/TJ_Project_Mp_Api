@@ -281,7 +281,7 @@ TJ_Project_Mp_Api/openapi/mp-api.openapi.json
 在 Apifox 中选择“导入 → OpenAPI/Swagger”，鉴权方式选择 Bearer Token。接口文件包含
 33 个操作与完整核心模型。
 
-## 八、验收门禁
+## 八、验收必须通过的检查
 
 ```bash
 pnpm run typecheck                 # 必须 0 错误

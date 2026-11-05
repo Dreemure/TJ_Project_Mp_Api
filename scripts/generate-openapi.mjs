@@ -55,7 +55,24 @@ const jsonBody = schema => ({
   content: { 'application/json': { schema } },
 })
 
+const aiId = { type: 'string', pattern: '^[a-f0-9-]{36}$' }
+const aiSession = { type: 'object', properties: { id: aiId, title: text, updatedAt: { type: 'integer', format: 'int64' } } }
+const aiMessage = { type: 'object', properties: { role: text, content: text } }
+const aiResponse = (operationId, summary, schema, extra = {}) => ({ tags: ['学习助手'], operationId, summary, security: bearer, responses: { ...ok(schema), ...errorResponses }, ...extra })
 const paths = {
+  '/api/aigc/capabilities': { get: aiResponse('getAiCapabilities', '助手功能状态', {type:'object',properties:{chatEnabled:{type:'boolean'},audioEnabled:{type:'boolean'}}}) },
+  '/api/aigc/audio/stt': { post: aiResponse('transcribeAiAudio','语音转文字',text,{requestBody:{required:true,content:{'multipart/form-data':{schema:{type:'object',required:['audioFile'],properties:{audioFile:{type:'string',format:'binary'}}}}}}}) },
+  '/api/aigc/audio/speech': { post: { ...aiResponse('synthesizeAiSpeech','回复朗读',text,{requestBody:jsonBody({type:'object',required:['text'],properties:{text:{type:'string',minLength:1,maxLength:4000}}})}), responses:{200:{description:'MP3 音频',content:{'audio/mpeg':{schema:{type:'string',format:'binary'}}}},...errorResponses} } },
+  '/api/aigc/session': { post: aiResponse('createAiSession', '创建助手会话', aiSession) },
+  '/api/aigc/history': { get: aiResponse('listAiSessions', '会话历史', { type: 'array', items: aiSession }) },
+  '/api/aigc/session/{id}': {
+    parameters: [{ name: 'id', in: 'path', required: true, schema: aiId }],
+    get: aiResponse('getAiMessages', '会话消息', { type: 'array', items: aiMessage }),
+    delete: aiResponse('deleteAiSession', '删除会话', { nullable: true }),
+    put: aiResponse('renameAiSession', '修改会话标题', { nullable: true }, { requestBody: jsonBody({ type: 'object', required: ['title'], properties: { title: { type: 'string', minLength: 1, maxLength: 80 } } }) }),
+  },
+  '/api/aigc/stop': { post: aiResponse('stopAiAnswer', '停止生成', { nullable: true }, { requestBody: jsonBody({ type: 'object', required: ['sessionId'], properties: { sessionId: aiId } }) }) },
+  '/api/aigc/answer': { post: aiResponse('getAiAnswer', '学习助手回复（完整回复）', { type: 'object', properties: { content: text, tools: { type: 'array', items: { type: 'object' } } } }, { requestBody: jsonBody({ type: 'object', required: ['sessionId', 'question'], properties: { sessionId: aiId, question: { type: 'string', minLength: 1, maxLength: 4000 } } }) }) },
   '/': {
     get: {
       tags: tag('运维'),

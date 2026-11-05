@@ -5,7 +5,7 @@
  *   1. 超限返回 **429 + `Retry-After`**，且**总放行数 == 阈值**（不是"大致差不多"）；
  *   2. **多 worker 下计数共享**：放行数仍是阈值，而不是 阈值 × worker 数；
  *   3. 登录类接口比读接口严（分档生效）；
- *   4. Redis 不可用时的行为与配置的策略一致（fail-open 放行 / fail-closed 503）。
+ *   4. Redis 不可用时的行为与配置的策略一致（故障时放行 放行 / 故障时拒绝 503）。
  *
  * 用法（阈值要调小，否则脚本得打几百个请求才触发限流）：
  *   $env:WEB_CONCURRENCY='4'
@@ -207,7 +207,7 @@ async function main() {
     }
 
     // ==================== 4) Redis 不可用 ====================
-    section('4) Redis 不可用时的策略（fail-open 放行 / fail-closed 503）');
+    section('4) Redis 不可用时的策略（故障时放行 放行 / 故障时拒绝 503）');
     {
       const { rateLimit: cfg, redisOk: nowOk } = await healthFeatures();
       note(`当前 checks.redis.ok = ${nowOk}，failMode = ${cfg?.failMode}`);

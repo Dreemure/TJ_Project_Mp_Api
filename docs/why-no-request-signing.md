@@ -75,7 +75,7 @@ PATH、按字典序排序的 QUERY、时间戳、nonce、body 摘要、`\n` 连�
    代价与边界见 `docs/architecture.md` 第 10.5 节。
 2. ~~证书固定没有做~~ → **改判：在小程序端做不到**，不是"还没做"。见下。
 3. ~~没有频次限制~~ → **已解决**：登录 10/分钟+60/小时（按 IP）、读写按 IP 与账号双维度，
-   超限 429 + `Retry-After`，Redis 不可用时默认放行（理由见 `docs/architecture.md` 第十一节）。
+   超限 429 + `Retry-After`。Redis 故障时读接口放行，登录、刷新和写接口返回 503（理由见 `docs/architecture.md` 第十一节）。
 
 ---
 

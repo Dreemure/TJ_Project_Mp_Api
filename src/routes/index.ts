@@ -9,6 +9,7 @@
  * 混进 payRoutes 会让人误以为它也要登录。
  */
 import { Elysia } from 'elysia';
+import { aigcRoutes } from './aigc.js';
 import { healthRoutes } from './health.js';
 import { courseRoutes } from './course.js';
 import { searchRoutes } from './search.js';
@@ -31,6 +32,7 @@ export const routes = new Elysia({ name: 'mp/routes' })
   .use(courseRoutes)
   .use(searchRoutes)
   .use(learningRoutes)
+  .use(aigcRoutes)
   .use(orderRoutes)
   .use(profileRoutes)
 

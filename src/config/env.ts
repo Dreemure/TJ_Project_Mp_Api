@@ -151,8 +151,8 @@ export const env = {
    * 阈值不是拍脑袋定的，选值理由写在 `.env.example` 与 docs/architecture.md 里，
    * 这里只强调两条设计前提：
    *   1. 登录类接口（未认证、可被暴力枚举）严，读接口（首页一次要点 4~6 个）宽；
-   *   2. Redis 不可用时**默认放行**（fail-open）。限流是保护措施、不是鉴权，
-   *      把可用性押在一次缓存抖动上不划算。需要反过来时可设 RATE_LIMIT_FAIL_MODE=closed。
+   *   2. Redis 不可用时，读接口默认放行，登录、刷新令牌和写接口返回 503。
+   *      `RATE_LIMIT_FAIL_MODE=closed` 可让读接口也采用拒绝策略。
    */
   ratelimit: {
     enabled: bool('RATE_LIMIT_ENABLED', true),

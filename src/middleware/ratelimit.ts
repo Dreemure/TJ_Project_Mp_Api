@@ -16,13 +16,13 @@
  *    ⚠️ 登录类接口**没有账号维度** —— 登录前根本不知道是谁，
  *    这是身份问题不是遗漏（详见下面 CLASS_RULES 的注释）。
  *
- * 3. **Redis 不可用时默认放行（fail-open），并且这不是"偷懒"。**
+ * 3. **Redis 故障按接口分级处理。**
  *    限流是**保护措施**，不是鉴权：它挡的是"用得太快"，不是"没有资格"。
  *    Redis 抖动时把所有请求拒掉，等于让一次缓存故障升级成整站不可用 ——
  *    攻击者甚至不需要攻击，随便一次 Redis 主从切换就能把服务打下线。
- *    反过来（fail-open）的代价是"Redis 挂的那段时间限流失效"，
- *    而且这段时间**有日志可查**。两害相权，选可用性。
- *    需要反过来时设 `RATE_LIMIT_FAIL_MODE=closed`，此时返回 **503**（不是 429）——
+ *    普通读接口在 Redis 故障时允许放行。登录、刷新令牌和写接口直接返回 **503**，
+ *    避免认证与高成本操作在故障窗口失去保护。`RATE_LIMIT_FAIL_MODE=closed` 可让读接口也返回 503。
+ *    此时返回 **503**（不是 429）——
  *    调用方并没有发得太快，是服务端无法判断，用 503 才是诚实的。
  *
  * ── 算法的选择：固定窗口（fixed window）──
@@ -151,19 +151,20 @@ function counterKey(cls: RateLimitClass, rule: WindowRule, subject: string): str
 /** 降级日志只在每个 worker 打一次：Redis 挂掉时每请求一行会把日志刷爆，反而丢掉真正的信息 */
 let degradedLogged = false;
 
-function applyFailurePolicy(reason: string, subject: string): void {
-  if (env.ratelimit.failMode === 'closed') {
+function applyFailurePolicy(reason: string, subject: string, cls: RateLimitClass): void {
+  if (env.ratelimit.failMode === 'closed' || cls !== 'read') {
     throw AppError.rateLimitUnavailable(
       '限流计数暂时不可用（RATE_LIMIT_FAIL_MODE=closed，宁可拒绝也不放行），请稍后重试'
     );
   }
   if (!degradedLogged) {
     degradedLogged = true;
-    logger.warn('Redis 不可用，限流本次降级为**放行**（fail-open）；后续同类降级只记 debug', {
+    logger.warn('Redis 不可用，读接口限流降级为放行（故障时放行）；认证与写接口仍拒绝', {
       reason,
       subject,
+      class: cls,
       failMode: env.ratelimit.failMode,
-      hint: '限流是保护措施而非鉴权；把它做成 fail-closed 会让一次 Redis 抖动升级为整站不可用',
+      hint: '认证、刷新和写接口在 Redis 故障时返回 503，读接口默认放行',
     });
   } else {
     logger.debug('限流降级放行', { reason, subject });
@@ -227,7 +228,7 @@ export async function enforceRateLimit(request: Request): Promise<void> {
   const ipSubject = `ip:${ip}`;
 
   if (!isRedisReady()) {
-    applyFailurePolicy('redis-not-ready', ipSubject);
+    applyFailurePolicy('redis-not-ready', ipSubject, cls);
     return;
   }
 
@@ -278,7 +279,7 @@ export async function enforceRateLimit(request: Request): Promise<void> {
     }
   } catch (e) {
     if (AppError.isAppError(e)) throw e; // 上面那两个 429/503 不能被当成"Redis 故障"
-    applyFailurePolicy(e instanceof Error ? e.message : String(e), ipSubject);
+    applyFailurePolicy(e instanceof Error ? e.message : String(e), ipSubject, cls);
   }
 }
 

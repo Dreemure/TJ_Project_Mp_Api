@@ -535,15 +535,15 @@ export async function revokeToken(jti: string, expSeconds: number): Promise<void
 /**
  * token 是否已被吊销。
  *
- * 降级策略：Redis 不可用时**放行**（fail-open），并记 warn。
- * 权衡说明：另一种选择是 fail-closed（Redis 挂了所有请求 401），
+ * 降级策略：Redis 不可用时**放行**（故障时放行），并记 warn。
+ * 权衡说明：另一种选择是 故障时拒绝（Redis 挂了所有请求 401），
  * 那意味着一次 Redis 抖动会把全部在线用户踢下线 —— 对这个小程序来说
  * 可用性损失远大于"个别已登出的 token 在 Redis 故障期间仍可用"的风险
  * （token 本身仍有有效期上限）。这是**明确的取舍**，不是遗漏。
  */
 export async function isTokenRevoked(jti: string): Promise<boolean> {
   if (!isRedisReady()) {
-    logger.warn('Redis 不可用，跳过 token 吊销检查（fail-open）', { jti });
+    logger.warn('Redis 不可用，跳过 token 吊销检查（故障时放行）', { jti });
     return false;
   }
   const value = await tryRedis(async (redis) => redis.get(`${REVOKE_KEY_PREFIX}${jti}`), null);

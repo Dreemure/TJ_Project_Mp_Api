@@ -213,7 +213,7 @@ export type RotateOutcome =
  */
 export async function peekChainAccountId(chainId: string): Promise<string | null> {
   if (!isRedisReady()) {
-    // 与轮换保持一致：这里也不 fail-open —— 拿不到账号身份就不该往下走
+    // 与轮换保持一致：这里也不 故障时放行 —— 拿不到账号身份就不该往下走
     throw AppError.dependency('会话存储暂时不可用，无法完成登录续期，请稍后重试');
   }
   const accountId = await tryRedis<string | null>(
@@ -238,7 +238,7 @@ export async function rotateRefreshToken(
   const ttl = env.auth.refreshExpireSeconds;
 
   if (!isRedisReady()) {
-    // refresh 与登出一样属于"必须真的发生"的操作：不能像限流那样 fail-open，
+    // refresh 与登出一样属于"必须真的发生"的操作：不能像限流那样 故障时放行，
     // 否则 Redis 一挂就等于"一次性"失效，同一个 refresh token 可以被无限次使用。
     throw AppError.dependency('会话存储暂时不可用，无法完成登录续期，请稍后重试');
   }
