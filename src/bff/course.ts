@@ -364,6 +364,12 @@ export async function getCourseDetail(
   });
   if (!course?.id) throw AppError.notFound('课程不存在或已下架');
 
+  // 浏览量是旁路统计：Redis 写入失败不能影响课程详情正常返回。
+  await gatewayRequest<number>(`/course/v2/courses/${courseId}/views`, {
+    method: 'POST',
+    userId: gatewayUserId(userId),
+  }).catch(() => undefined);
+
   const categories = await fetchAllCategories();
   const categoryName = (id: unknown) =>
     categories.find((item) => item.id === toId(id))?.name ?? null;
