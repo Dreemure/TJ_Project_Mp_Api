@@ -73,6 +73,9 @@ function describeValidation(error: unknown): string {
  *   声明成 global 后，钩子被提升到根实例，对所有路由生效。
  */
 export const errorPlugin = new Elysia({ name: 'mp/error' }).onError({ as: 'global' }, ({ code, error, set, request }) => {
+  if (request.signal.aborted && error instanceof Error && error.name === 'AbortError') {
+    return new Response(null, { status: 499 });
+  }
   const requestId = requestIdOf(request);
   const path = new URL(request.url).pathname;
 

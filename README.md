@@ -7,7 +7,7 @@
 Java 的业务表。
 
 唯一保留的数据层写入是 `tj_user.mp_account`：Java 用户表没有 openid/unionid，纯微信用户
-必须由小程序身份域单独承载。Redis 只用于 BFF 刷新会话、access token 吊销名单和限流。
+必须由小程序身份域单独承载。BFF 专用 Redis 保存刷新会话、令牌吊销记录、限流计数和微信凭据缓存。
 
 > 为什么是这个形态、和 Java 侧的边界在哪 —— 见 [`docs/architecture.md`](docs/architecture.md) 与
 > [`docs/diff-vs-java.md`](docs/diff-vs-java.md)。接口清单见 [`docs/api.md`](docs/api.md)。
@@ -23,7 +23,7 @@ cp .env.example .env          # Windows: copy .env.example .env
 node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"   # 生成一个填进去
 
 # BFF 自身依赖（MySQL 8 / Redis 7）
-docker compose -f ../TJ_Project_Api/docker/docker-compose.yaml up -d tj-mysql tj-redis
+docker compose -f ../TJ_Project_Api/docker/docker-compose.yaml up -d tj-mysql tj-mp-redis
 
 # 同时启动 Java 网关、auth/user/course/learning/trade/pay/search 服务。
 # BFF 的业务请求全部经 GATEWAY_BASE_URL 转发。
@@ -43,6 +43,8 @@ node scripts/verify-cluster.mjs    # 健康检查 + 多 worker 分发 + 错误�
 pnpm run verify:openapi            # 校验 Apifox OpenAPI 文件
 # 全业务冒烟需要 Java 端完整启动，并挂载 auth 私钥供 BFF 签发短 TTL 下游 token。
 ```
+
+已有本地 `.env` 时，把 `REDIS_PORT` 改为 `6380` 后重启 BFF。新实例从空库启动，使用旧刷新令牌的客户端需要重新登录。有真实用户的环境切换时，需要同时轮换 BFF 的 `JWT_SECRET`，让切换前签发的访问令牌立即失效。
 
 `verify-cluster.mjs` 不需要登录；全业务验证需要 Java 领域服务和网关同时就绪。
 
@@ -105,7 +107,8 @@ pnpm run verify:openapi            # 校验 Apifox OpenAPI 文件
 | `RATE_LIMIT_*` | 否 | 限流开关/阈值/降级策略，**默认开启**（登录 10/分+60/时，读 240/分，写 60/分）。理由见 `.env.example` |
 | `MYSQL_*` | 否 | 默认 `root@127.0.0.1:3306`；`MYSQL_DB_*` 配分库名 |
 | `MYSQL_POOL_SIZE` / `MYSQL_CONNECT_TIMEOUT_MS` | 否 | 默认 `5` / `3000`。⚠️ **每个 worker 各持一个池**，worker 数 × 池大小 = 实际连接数 |
-| `REDIS_*` | 否 | 默认 `127.0.0.1:6379` 无密码 |
+| `REDIS_*` | 否 | 本机默认 `127.0.0.1:6380`，Kubernetes 使用 `tj-mp-redis:6379` |
+| `AIGC_QUEUE_*` | 否 | AI 文字回复共用队列，默认并发 4、等待 32、最多等 4 秒。所有 BFF 实例使用相同配置 |
 | `GATEWAY_BASE_URL` | 否 | Java 网关地址，默认 `http://127.0.0.1:10010` |
 | `GATEWAY_JWT_PRIVATE_KEY_PATH` | **是** | auth-service 当前 RS256 私钥；BFF 只用于签发短 TTL 下游 token |
 | `GATEWAY_JWT_ISSUER` | 否 | 默认 `tj-auth`，必须与 Java auth 配置一致 |

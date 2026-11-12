@@ -97,9 +97,15 @@ export const env = {
 
   redis: {
     host: str('REDIS_HOST', '127.0.0.1'),
-    port: int('REDIS_PORT', 6379),
+    port: int('REDIS_PORT', 6380),
     password: str('REDIS_PASSWORD', ''),
     db: int('REDIS_DB', 0),
+  },
+
+  aigcQueue: {
+    maxConcurrent: int('AIGC_QUEUE_MAX_CONCURRENT', 4),
+    maxWaiting: int('AIGC_QUEUE_MAX_WAITING', 32),
+    waitTimeoutMs: int('AIGC_QUEUE_WAIT_TIMEOUT_MS', 4000),
   },
 
   /**
@@ -239,6 +245,16 @@ export function assertRequiredConfig(): void {
 
   if (env.concurrency < 1 || env.concurrency > 128) {
     problems.push(`WEB_CONCURRENCY 必须在 1~128 之间，当前值为 ${env.concurrency}`);
+  }
+
+  if (env.aigcQueue.maxConcurrent < 1 || env.aigcQueue.maxConcurrent > 128) {
+    problems.push('AIGC_QUEUE_MAX_CONCURRENT 必须在 1~128 之间');
+  }
+  if (env.aigcQueue.maxWaiting < 1 || env.aigcQueue.maxWaiting > 256) {
+    problems.push('AIGC_QUEUE_MAX_WAITING 必须在 1~256 之间');
+  }
+  if (env.aigcQueue.waitTimeoutMs < 250 || env.aigcQueue.waitTimeoutMs > 5000) {
+    problems.push('AIGC_QUEUE_WAIT_TIMEOUT_MS 必须在 250~5000 之间');
   }
 
   if (env.mysql.poolSize < 1 || env.mysql.poolSize > 100) {

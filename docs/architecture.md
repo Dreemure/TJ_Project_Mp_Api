@@ -65,7 +65,7 @@ BFF 调用网关时使用 `gateway-token.service.ts` 签发短 TTL RS256 token�
 | 数据 | 权威来源 | BFF 权限 |
 |:--|:--|:--|
 | `mp_account` | tj-mp-api | 读写 |
-| BFF refresh chain / token blacklist / rate limit | Redis | 读写 |
+| BFF 刷新会话、令牌吊销、限流和微信凭据缓存 | BFF 专用 Redis（`tj-mp-redis`） | 读写 |
 | 课程、分类、目录 | tj-course | 经网关只读 |
 | 搜索索引与推荐 | tj-search | 经网关只读 |
 | 学习计划与记录 | tj-learning | 经网关读写 |

@@ -57,7 +57,15 @@ const jsonBody = schema => ({
 
 const aiId = { type: 'string', pattern: '^[a-f0-9-]{36}$' }
 const aiSession = { type: 'object', properties: { id: aiId, title: text, updatedAt: { type: 'integer', format: 'int64' } } }
-const aiMessage = { type: 'object', properties: { role: text, content: text } }
+const aiReference = { type: 'object', properties: { id: aiId, title: text, source: text, version: int, chunk: int, text } }
+const aiReferences = { type: 'array', items: aiReference }
+const aiVote = { type: 'string', enum: ['up', 'down', 'report', 'clear'] }
+const aiMessage = { type: 'object', properties: { id: aiId, role: text, content: text, references: aiReferences, feedback: aiVote } }
+const aiQuestion = jsonBody({
+  type: 'object',
+  required: ['sessionId', 'question'],
+  properties: { sessionId: aiId, question: { type: 'string', minLength: 1, maxLength: 4000 }, regenerateMessageId: aiId },
+})
 const aiResponse = (operationId, summary, schema, extra = {}) => ({ tags: ['学习助手'], operationId, summary, security: bearer, responses: { ...ok(schema), ...errorResponses }, ...extra })
 const paths = {
   '/api/aigc/capabilities': { get: aiResponse('getAiCapabilities', '助手功能状态', {type:'object',properties:{chatEnabled:{type:'boolean'},audioEnabled:{type:'boolean'}}}) },
@@ -72,7 +80,24 @@ const paths = {
     put: aiResponse('renameAiSession', '修改会话标题', { nullable: true }, { requestBody: jsonBody({ type: 'object', required: ['title'], properties: { title: { type: 'string', minLength: 1, maxLength: 80 } } }) }),
   },
   '/api/aigc/stop': { post: aiResponse('stopAiAnswer', '停止生成', { nullable: true }, { requestBody: jsonBody({ type: 'object', required: ['sessionId'], properties: { sessionId: aiId } }) }) },
-  '/api/aigc/answer': { post: aiResponse('getAiAnswer', '学习助手回复（完整回复）', { type: 'object', properties: { content: text, tools: { type: 'array', items: { type: 'object' } } } }, { requestBody: jsonBody({ type: 'object', required: ['sessionId', 'question'], properties: { sessionId: aiId, question: { type: 'string', minLength: 1, maxLength: 4000 } } }) }) },
+  '/api/aigc/answer': { post: aiResponse('getAiAnswer', '学习助手回复（完整回复）', {
+    type: 'object',
+    properties: { content: text, tools: { type: 'array', items: { type: 'object' } }, messageId: aiId, references: aiReferences },
+  }, { requestBody: aiQuestion, description: '与流式回复共用等候队列。队列已满或等待超时返回 429。' }) },
+  '/api/aigc/stream': { post: aiResponse('streamAiAnswer', '学习助手回复（逐段返回）', text, {
+    requestBody: aiQuestion,
+    description: '与完整回复共用等候队列。队列已满或等待超时返回 429。',
+    responses: {
+      200: { description: 'SSE。事件类型为 data、param、references、message、error、stop。空闲时发送心跳注释。', content: { 'text/event-stream': { schema: text } } },
+      ...errorResponses,
+    },
+  }) },
+  '/api/aigc/session/{id}/feedback': {
+    parameters: [{ name: 'id', in: 'path', required: true, schema: aiId }],
+    put: aiResponse('setAiFeedback', '提交或撤回回复反馈', { nullable: true }, {
+      requestBody: jsonBody({ type: 'object', required: ['messageId', 'vote'], properties: { messageId: aiId, vote: aiVote } }),
+    }),
+  },
   '/': {
     get: {
       tags: tag('运维'),
