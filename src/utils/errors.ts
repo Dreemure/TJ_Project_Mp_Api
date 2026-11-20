@@ -91,13 +91,9 @@ export class AppError extends Error {
   }
 
   /**
-   * 限流触发。`retryAfterSeconds` 会写进 `Retry-After` 响应头（RFC 6585 + RFC 9110）。
+   * 创建 429 错误并写入以秒为单位的 `Retry-After` 响应头。
    *
-   * ⚠️ 没有 `Retry-After` 的 429 是不完整的：客户端只能靠猜。
-   * 猜错的两个方向都有代价 —— 猜短了继续打（限流白做），
-   * 猜长了用户白等（体验无谓变差）。
-   *
-   * @param scope 是哪个维度触发的（`ip` / `account`），便于排查与前端文案
+   * @param extra 可选的限额、命中的规则和计数维度（`ip` 或 `account`）
    */
   static tooManyRequests(
     message: string,

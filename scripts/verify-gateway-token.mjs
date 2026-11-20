@@ -14,7 +14,8 @@ const [header, payload, signature] = token.split('.')
 if (!header || !payload || !signature) throw new Error('token is not a three-part JWT')
 
 const publicKey = await readFile(
-  resolve(root, '../tj-auth/src/main/resources/keys/public_key.pem'),
+  process.env.GATEWAY_JWT_PUBLIC_KEY_PATH ??
+    resolve(root, '../TJ_Project_Api/docker/tls/mp-gateway-jwt-public.pem'),
   'utf8',
 )
 const verifier = createVerify('RSA-SHA256').update(`${header}.${payload}`)
@@ -28,7 +29,15 @@ if (!rawPayload.includes(`"userId":${userId}`)) {
 }
 
 const claims = JSON.parse(rawPayload)
-if (claims.roleId !== 2 || claims.type !== 2 || claims.tokenType !== 'access') {
+if (
+  claims.iss !== 'tj-mp-gateway' ||
+  claims.aud !== 'tj-gateway' ||
+  claims.roleId !== 2 ||
+  claims.roleName !== 'student' ||
+  claims.type !== 2 ||
+  claims.loginScope !== 'user' ||
+  claims.tokenType !== 'access'
+) {
   throw new Error('BFF downstream token claims are incorrect')
 }
 

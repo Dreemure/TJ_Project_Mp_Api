@@ -2,7 +2,8 @@
  * refresh token 的签发、一次性轮换与**重放检测**。
  *
  * ── 为什么 refresh token 不是 JWT ──
- * access token 用 JWT 是因为它可以无状态校验；而 refresh token 的核心要求恰好相反：
+ * access token 用 JWT 完成签名和过期时间检查，受保护请求另查 Redis 中的会话状态。
+ * refresh token 使用随机票据，并依赖存储实现以下约束：
  *   · **一次性**：用过就必须失效 —— 必须有服务端状态；
  *   · **可吊销**：泄露后要能立刻作废整条链 —— 必须有服务端状态；
  *   · **重放可检测**：再收到一个"用过的"token 时要知道它曾经存在过 —— 必须有服务端状态。
@@ -10,7 +11,7 @@
  * "既自包含又不可信"的假象（签名有效 ≠ 还有效）。
  *
  * ── 数据模型：一条链（chain）= 一次登录会话 ──
- *   mp:auth:rtc:{chainId}          HASH { accountId, uid, currentHash, currentJti, issuedAt }
+ *   mp:auth:rtc:{chainId}         HASH { accountId, currentHash }
  *   mp:auth:rtu:{chainId}:{hash}   已用标记（"这个 token 曾经存在并且被用掉了"）
  *   mp:auth:rtacct:{accountId}     SET of chainId（登出时按账号一次性吊销全部会话）
  *
@@ -24,12 +25,7 @@
  * `../../` 之类的花样构造出别的键（键注入），或用超长串把内存打爆。
  * 正则里只允许 base64url 字符集 + 固定长度，键名空间就完全受控。
  *
- * ── 重放检测为什么这么重要（这是整套方案唯一真正提升安全性的部分）──
- * 单纯"轮换 + 一次性"只能让旧 token 作废，攻击者与真实用户会各拿一半：
- * 攻击者先用旧 token 刷新 → 真实用户下次刷新时会失败（旧 token 已失效），
- * 但**没有任何人知道发生过泄露**。加上"再用即判定泄露"之后，
- * 同一个 token 的第二次使用会**整条链吊销**，两边一起下线，
- * 用户被迫重新登录 —— 这才把"凭证泄露"从静默事件变成必须处理的事件。
+ * 旧票据再次使用时删除会话。所有引用该会话的 Access Token 在下一次校验时失效。
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { env } from '../config/env.js';
@@ -72,7 +68,7 @@ function sha256Hex(input: string): string {
  */
 export function newRefreshToken(chainId?: string): RefreshTokenMaterial {
   const id = chainId ?? randomBytes(16).toString('base64url');
-  // 48 字节随机 ≈ 384 bit：即使把 TTL 放到 30 天，在线爆破也完全不可行
+  // 每次签发或轮换都生成 32 字节的随机秘密。
   const secret = randomBytes(32).toString('base64url');
   const token = `${TOKEN_PREFIX}.${id}.${secret}`;
   return { token, chainId: id, hash: sha256Hex(token) };
@@ -91,57 +87,34 @@ export function parseRefreshToken(token: unknown): ParsedRefreshToken | null {
   return { chainId, hash: sha256Hex(token) };
 }
 
-export interface IssueRefreshChainInput {
-  accountId: string;
-  /** 业务 user id（= link_user_id ?? accountId），轮换时原样带回来，不用再查库 */
-  userId: string;
-  /** 与本次 refresh token **配对**签发的 access token 的 jti（重放时连它一起拉黑） */
-  accessJti: string;
-}
-
 export interface IssuedRefreshChain {
   token: string;
+  chainId: string;
   expiresIn: number;
 }
 
-/**
- * 新开一条 refresh 链（登录时调用）。
- *
- * ⚠️ 这里**故意让异常往外抛**：调用方（登录流程）必须自己决定"Redis 挂了要不要
- * 让用户登不进来"。把这个决定藏在这里，等于替所有调用方做了一个他们看不见的取舍。
- * 当前的选择见 auth.service.ts 的 buildLoginResult：**降级签发、照常登录**。
- */
-export async function issueRefreshChain(input: IssueRefreshChainInput): Promise<IssuedRefreshChain> {
+/** 登录时先写入会话和账号索引，成功后才能签发 access token。 */
+export async function issueRefreshChain(accountId: string): Promise<IssuedRefreshChain> {
   const material = newRefreshToken();
   const ttl = env.auth.refreshExpireSeconds;
   const redis = getRedis();
 
-  await redis
+  const results = await redis
     .multi()
-    // ⚠️ 用 HMSET 而不是 `hset(key, {多字段})`。
-    //
-    // ioredis 的 `hset(key, obj)` 会发出**多字段 HSET**（`HSET k f v f2 v2`），
-    // 而多字段 HSET 是 **Redis 4.0** 才有的语法 —— 在 3.x 上直接报
-    // `ERR wrong number of arguments for 'hset'`，于是 refresh 全链路恒 503，
-    // 而登录那条路径会降级成"登录成功但没有 refreshToken"（不报错！）。
-    // 本机默认的 Redis 恰好就是 3.0.504，所以这不是理论问题。
-    //
-    // HMSET 在 3.x 与 4+ 上都可用（4.0 起它只是 HSET 的别名，未移除），
-    // 用它就等于把这个版本要求彻底消掉，不需要在启动时再做版本探测。
+    // 保持对本地 Redis 3 的兼容性。
     .hmset(chainKey(material.chainId), {
-      accountId: input.accountId,
-      uid: input.userId,
+      accountId,
       currentHash: material.hash,
-      currentJti: input.accessJti,
-      issuedAt: String(Math.floor(Date.now() / 1000)),
     })
     .expire(chainKey(material.chainId), ttl)
-    // 账号 → 链 的反向索引：登出（尤其是没带 refreshToken 的登出）要靠它找到全部会话
-    .sadd(accountKey(input.accountId), material.chainId)
-    .expire(accountKey(input.accountId), ttl)
+    .sadd(accountKey(accountId), material.chainId)
+    .expire(accountKey(accountId), ttl)
     .exec();
+  if (!results || results.some(([error]) => error !== null)) {
+    throw AppError.dependency('会话存储暂时不可用');
+  }
 
-  return { token: material.token, expiresIn: ttl };
+  return { token: material.token, chainId: material.chainId, expiresIn: ttl };
 }
 
 /**
@@ -152,43 +125,34 @@ export async function issueRefreshChain(input: IssueRefreshChainInput): Promise<
  * **两个请求都以为自己成功**，各自签发一对新 token —— 一次性保证当场失效。
  * Lua 脚本在 Redis 里是单线程执行的，天然没有这个窗口。
  *
- * KEYS[1] = 链元数据   KEYS[2] = 本次带来的 token 的"已用"标记
- * ARGV[1] = sha256(带来的 token)   ARGV[2] = sha256(新的 token)
- * ARGV[3] = 新 access token 的 jti  ARGV[4] = 链的新 TTL（秒）
- * 返回 { 1, accountId }                     轮换成功
- *      { 2, accountId, 被顶掉的那个 jti }    重放：整条链已吊销
- *      { 3, '' }                             token 无效/已过期（链不存在）
+ * KEYS 按顺序为会话、旧票据的已用标记、账号会话索引。
+ * ARGV 按顺序为旧哈希、新哈希、有效期、账号 ID、会话 ID。
+ * 返回 1 表示成功，2 表示已因重放撤销，3 表示无效。
  */
 const ROTATE_SCRIPT = `
-local raw = redis.call('HGETALL', KEYS[1])
-if #raw == 0 then
-  return {3, ''}
+if redis.call('HGET', KEYS[1], 'accountId') ~= ARGV[4] then
+  return 3
 end
-local meta = {}
-for i = 1, #raw, 2 do meta[raw[i]] = raw[i + 1] end
 
-if meta['currentHash'] == ARGV[1] then
+if redis.call('HGET', KEYS[1], 'currentHash') == ARGV[1] then
   redis.call('HSET', KEYS[1], 'currentHash', ARGV[2])
-  redis.call('HSET', KEYS[1], 'currentJti', ARGV[3])
-  redis.call('EXPIRE', KEYS[1], ARGV[4])
-  redis.call('SET', KEYS[2], '1', 'EX', ARGV[4])
-  return {1, meta['accountId']}
+  redis.call('EXPIRE', KEYS[1], ARGV[3])
+  redis.call('SET', KEYS[2], '1', 'EX', ARGV[3])
+  redis.call('SADD', KEYS[3], ARGV[5])
+  redis.call('EXPIRE', KEYS[3], ARGV[3])
+  return 1
 end
 
 if redis.call('EXISTS', KEYS[2]) == 1 then
   redis.call('DEL', KEYS[1])
-  return {2, meta['accountId'], meta['currentJti'] or ''}
+  redis.call('SREM', KEYS[3], ARGV[5])
+  return 2
 end
 
-return {3, ''}
+return 3
 `;
 
-export type RotateOutcome =
-  | { status: 'ok'; accountId: string }
-  /** 重放：链已吊销。`revokedJti` 是当前那条 access token，调用方应顺手拉黑 */
-  | { status: 'replay'; accountId: string; revokedJti: string | null }
-  /** token 不存在/已过期/伪造（**不区分**，不给攻击者探测反馈） */
-  | { status: 'invalid' };
+type RotateStatus = 'ok' | 'replay' | 'invalid';
 
 /**
  * **只读**窥探：这条链属于哪个账号。不改任何状态。
@@ -213,27 +177,20 @@ export type RotateOutcome =
  */
 export async function peekChainAccountId(chainId: string): Promise<string | null> {
   if (!isRedisReady()) {
-    // 与轮换保持一致：这里也不 故障时放行 —— 拿不到账号身份就不该往下走
-    throw AppError.dependency('会话存储暂时不可用，无法完成登录续期，请稍后重试');
+    throw AppError.dependency('会话存储暂时不可用，请稍后重试');
   }
-  const accountId = await tryRedis<string | null>(
-    async (redis) => redis.hget(chainKey(chainId), 'accountId'),
-    null
-  );
-  return typeof accountId === 'string' && accountId !== '' ? accountId : null;
+  try {
+    return await getRedis().hget(chainKey(chainId), 'accountId');
+  } catch (error) {
+    throw AppError.dependency('会话存储暂时不可用，请稍后重试', error);
+  }
 }
 
-/**
- * 用 refresh token 换一对新 token（轮换）。
- *
- * @param material  客户端带来的 token 的解析结果
- * @param newAccessJti 即将签发的 access token 的 jti（必须**先**生成，
- *                     因为它要被原子地写进链元数据 —— 重放时才能把配对的 access token 一起拉黑）
- */
+/** 轮换票据并续期账号索引，或在检测到重放时撤销会话。 */
 export async function rotateRefreshToken(
   material: ParsedRefreshToken,
-  newAccessJti: string
-): Promise<{ outcome: RotateOutcome; next: RefreshTokenMaterial }> {
+  accountId: string
+): Promise<{ status: RotateStatus; next: RefreshTokenMaterial }> {
   const next = newRefreshToken(material.chainId);
   const ttl = env.auth.refreshExpireSeconds;
 
@@ -247,41 +204,31 @@ export async function rotateRefreshToken(
   try {
     raw = await getRedis().eval(
       ROTATE_SCRIPT,
-      2,
+      3,
       chainKey(material.chainId),
       usedKey(material.chainId, material.hash),
+      accountKey(accountId),
       material.hash,
       next.hash,
-      newAccessJti,
-      String(ttl)
+      String(ttl),
+      accountId,
+      material.chainId
     );
   } catch (e) {
     logger.warn('refresh 轮换脚本执行失败', { err: e });
     throw AppError.dependency('会话存储暂时不可用，无法完成登录续期，请稍后重试');
   }
 
-  const result = Array.isArray(raw) ? raw : [];
-  const code = Number(result[0] ?? 3);
-  const accountId = typeof result[1] === 'string' ? result[1] : '';
-
+  const code = Number(raw);
   if (code === 1) {
-    // 账号索引的 TTL 顺手续一下：它可能比链先过期（链每次轮换都会续期）
-    await tryRedis(async (redis) => {
-      await redis
-        .multi()
-        .sadd(accountKey(accountId), material.chainId)
-        .expire(accountKey(accountId), ttl)
-        .exec();
-    }, undefined);
-    return { outcome: { status: 'ok', accountId }, next };
+    return { status: 'ok', next };
   }
 
   if (code === 2) {
-    const revokedJti = typeof result[2] === 'string' && result[2] !== '' ? result[2] : null;
-    return { outcome: { status: 'replay', accountId, revokedJti }, next };
+    return { status: 'replay', next };
   }
 
-  return { outcome: { status: 'invalid' }, next };
+  return { status: 'invalid', next };
 }
 
 /**
@@ -291,56 +238,47 @@ export async function rotateRefreshToken(
  * 那条"当前 live"的 token 因此立刻失去作用 —— 不需要额外维护一张
  * "哪些 token 还活着"的表（少一份状态就少一处不一致）。
  */
-export async function revokeRefreshChain(chainId: string): Promise<void> {
-  await tryRedis(async (redis) => {
-    await redis.del(chainKey(chainId));
-  }, undefined);
-}
-
-export interface RevokedChains {
-  /** 被吊销的会话条数 */
-  chains: number;
-  /** 这些会话当前持有的 access token 的 jti —— 调用方可以顺手拉黑，缩短残余窗口 */
-  jtis: string[];
+export async function revokeRefreshChain(chainId: string, accountId: string): Promise<boolean> {
+  const revokeOwnedChain = `
+    if redis.call('HGET', KEYS[1], 'accountId') ~= ARGV[1] then
+      return 0
+    end
+    redis.call('DEL', KEYS[1])
+    redis.call('SREM', KEYS[2], ARGV[2])
+    return 1
+  `;
+  try {
+    const result = await getRedis().eval(revokeOwnedChain, 2, chainKey(chainId), accountKey(accountId), accountId, chainId);
+    return result === 1;
+  } catch (error) {
+    throw AppError.dependency('登出失败：会话存储暂时不可用，请稍后重试', error);
+  }
 }
 
 /**
- * 吊销某个账号的**全部** refresh 链（登出未带 refreshToken 时的兜底、以及运维强制下线）。
- *
- * 为什么登出时"拿不到 refreshToken 就吊销全部"：
- * 登出的语义是"我退出登录"。如果因为客户端没带 refreshToken 就只拉黑 access token，
- * 那条 refresh 链还能活 30 天并随时换出新的 access token ——
- * 用户以为已经退出，实际上会话还能被续命。宁可多杀几个会话（用户重新登录即可），
- * 也不能留下一个"看起来退出了"的后门。
+ * 移除账号的会话索引及其各条会话。对应的访问令牌和刷新令牌在后续校验中失效。
  */
-export async function revokeAllRefreshChains(accountId: string): Promise<RevokedChains> {
-  const key = accountKey(accountId);
-  const chainIds = await tryRedis(async (redis) => redis.smembers(key), [] as string[]);
-  if (chainIds.length === 0) return { chains: 0, jtis: [] };
-
-  const jtis = await tryRedis(
-    async (redis) => {
-      const pipeline = redis.pipeline();
-      for (const chainId of chainIds) pipeline.hget(chainKey(chainId), 'currentJti');
-      const results = await pipeline.exec();
-      return (results ?? [])
-        .map(([, value]) => (typeof value === 'string' && value !== '' ? value : null))
-        .filter((value): value is string => value !== null);
-    },
-    [] as string[]
-  );
-
-  await tryRedis(async (redis) => {
-    const pipeline = redis.pipeline();
-    for (const chainId of chainIds) pipeline.del(chainKey(chainId));
-    pipeline.del(key);
-    await pipeline.exec();
-  }, undefined);
-
-  return { chains: chainIds.length, jtis };
+export async function revokeAllRefreshChains(accountId: string): Promise<number> {
+  const revokeAll = `
+    local count = 0
+    for _, id in ipairs(redis.call('SMEMBERS', KEYS[1])) do
+      local chain = ARGV[1] .. id
+      if redis.call('HGET', chain, 'accountId') == ARGV[2] then
+        count = count + redis.call('DEL', chain)
+      end
+    end
+    redis.call('DEL', KEYS[1])
+    return count
+  `;
+  try {
+    const result = await getRedis().eval(revokeAll, 1, accountKey(accountId), chainKey(''), accountId);
+    return Number(result);
+  } catch (error) {
+    throw AppError.dependency('登出失败：会话存储暂时不可用，请稍后重试', error);
+  }
 }
 
-/** 供 /health 与排查使用：当前账号还有几条活跃会话 */
+/** 返回账号会话索引中的条目数，条目可能包含已过期的会话。Redis 不可用时返回 -1。 */
 export async function countActiveChains(accountId: string): Promise<number> {
   if (!isRedisReady()) return -1;
   return tryRedis(async (redis) => redis.scard(accountKey(accountId)), -1);

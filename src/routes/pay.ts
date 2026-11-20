@@ -83,7 +83,7 @@ export const payRoutes = new Elysia({ prefix: '/api/pay', tags: ['支付'] })
       const result = await createPrepay({
         userId,
         orderId: body.orderId,
-        // 小程序支付必须要 openid；手机号登录的账号没有 openid，由 service 给出明确提示
+        // 从已认证账号读取 openid，缺失时由支付服务返回提示。
         openid: account.openid,
       });
       return reply(result);

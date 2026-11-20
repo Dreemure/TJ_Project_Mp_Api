@@ -1,22 +1,8 @@
 /**
- * 健康检查。
- *
- * ── 设计目标：一眼区分"服务挂了"和"依赖挂了" ──
- * 这是用户明确提出的要求。做法是把结论分成三层，且**永远返回 200 以外的判断信息**：
- *
- *   · `status: "ok"`        —— 服务与全部依赖都正常
- *   · `status: "degraded"`  —— **服务本身活着**（能接受请求、能返回这个 JSON），
- *                              但有依赖不可用（MySQL / Redis / 迁移未执行）
- *   · `status: "down"`      —— 关键依赖（MySQL）完全不可用，业务接口基本都不能用了
- *
- * 关键点：health 接口自己永远返回 HTTP 200（除非进程真的没起来）。
- * 为什么不用 503 表示退化：K8s/负载均衡/监控探针看到 5xx 通常会直接重启或摘掉实例，
- * 而"Redis 连不上"重启进程没有任何用（问题在 Redis 侧），
- * 反而会把一个还能提供大部分功能的实例打掉。所以**状态码交给探针配置去判断，
- * 我们只把事实说清楚**。真正需要"摘流量"的场景（MySQL 全挂）已由 status=down 表达。
- *
- * ⚠️ `/health` 不查 `mp_account` 表之外的东西，也不做写操作 ——
- * 探针会高频调用，健康检查自己不能成为负载。
+ * 健康报告和 Kubernetes 探针。
+ * `/health` 通过响应体区分依赖正常、账号表检查失败和关键依赖不可用。
+ * `/health/live` 只检查进程能否响应。MySQL、Redis 或 Java 网关不可用时，
+ * `/health/ready` 返回 503，供负载均衡停止向实例转发流量。
  */
 import { Elysia, t } from 'elysia';
 import { env } from '../config/env.js';
@@ -68,8 +54,7 @@ interface HealthReport {
 }
 
 async function buildReport(): Promise<HealthReport> {
-  // 三个检查并发跑：串行的话 MySQL 连接超时 3s + Redis 3s = 6s，
-  // 探针的超时时间通常比这还短，会误判成"服务挂了"
+  // 并发检查依赖，避免各自的超时叠加。
   const [mysql, redis, migrations, gateway] = await Promise.all([
     pingMysql('user'),
     pingRedis(),
@@ -79,7 +64,7 @@ async function buildReport(): Promise<HealthReport> {
 
   // BFF 自身仍依赖 MySQL(账号/迁移)、Redis(会话/限流) 与 Java 网关。
   const criticalDown = !mysql.ok || !redis.ok || !gateway.ok;
-  // Redis 与"迁移未跑"属于退化：服务能响应，部分功能不可用
+  // 关键依赖可用但账号表检查失败时，报告 degraded。
   const degraded = !migrations.ok;
 
   return {

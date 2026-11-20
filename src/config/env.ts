@@ -116,9 +116,9 @@ export const env = {
     baseUrl: str('GATEWAY_BASE_URL', 'http://127.0.0.1:10010'),
     privateKeyPath: str(
       'GATEWAY_JWT_PRIVATE_KEY_PATH',
-      '../tj-auth/src/main/resources/keys/private_key.pem',
+      '../TJ_Project_Api/docker/tls/mp-gateway-jwt-private.pem',
     ),
-    issuer: str('GATEWAY_JWT_ISSUER', 'tj-auth'),
+    issuer: str('GATEWAY_JWT_ISSUER', 'tj-mp-gateway'),
     tokenTtlSeconds: int('GATEWAY_TOKEN_TTL_SECONDS', 300),
     timeoutMs: int('GATEWAY_TIMEOUT_MS', 8000),
     roleId: int('GATEWAY_ROLE_ID', 2),
@@ -129,19 +129,7 @@ export const env = {
 
   auth: {
     jwtSecret: str('JWT_SECRET'),
-    /**
-     * 访问令牌 TTL。默认从 7 天（604800）**收紧到 30 分钟**。
-     *
-     * 为什么改默认值而不是"只让部署方去调"：默认值就是事实上的生产配置 ——
-     * 一个 7 天有效的 bearer token，一旦从明文 Storage 里泄露，攻击者有 7 天窗口，
-     * 而 JWT 是**无状态**的，服务端没有便宜的办法把单个 token 收回来
-     * （只能靠黑名单，那是另一份状态）。
-     * 缩短 TTL 是唯一"不增加服务端状态就能缩小泄露窗口"的手段。
-     *
-     * 30 分钟的依据：小程序的一次连续使用（看课/下单）远短于这个时长，
-     * 而 refresh token（30 天，一次性、可吊销）保证用户不会被频繁要求重新登录。
-     * 调整时请连带看 `JWT_REFRESH_EXPIRE_SECONDS` 与 docs/architecture.md 的说明。
-     */
+    /** 访问令牌默认有效 30 分钟。Redis 会话被撤销后，关联的访问令牌也会失效。 */
     expireSeconds: int('JWT_EXPIRE_SECONDS', 30 * 60),
     /**
      * refresh token TTL。**不放进 JWT**：它是"随机串 + Redis 里的一条记录"，

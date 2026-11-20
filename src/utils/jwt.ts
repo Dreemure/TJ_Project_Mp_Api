@@ -14,7 +14,8 @@
  *   sub  账号 id（字符串！雪花 id 超过 2^53，用 number 会在 JS 侧悄悄丢精度）
  *   uid  业务用户 id（课程/订单/学习表里用的那个 id）
  *   typ  账号类型
- *   jti  token 唯一 id，登出时按它拉黑
+ *   jti  token 唯一 id
+ *   sid  Redis 会话 ID，用于校验会话是否被撤销
  *   iss / iat / exp
  * ⚠️ 绝不要把手机号、openid 之类敏感信息放进载荷：它是 Base64 而不是加密。
  */
@@ -27,6 +28,7 @@ interface JwtPayload {
   uid: string;
   typ: string;
   jti: string;
+  sid: string;
   iss: string;
   iat: number;
   exp: number;
@@ -40,42 +42,22 @@ function sign(data: string): string {
   return createHmac('sha256', env.auth.jwtSecret).update(data).digest('base64url');
 }
 
-/**
- * 生成一个新的 `jti`（token 唯一 id）。
- *
- * 单独暴露出来，是因为 **refresh 轮换需要提前拿到它**（见 {@link IssueTokenInput.jti}）；
- * 用 `issueToken({accountId:'0'})` 去"骗"一个 jti 出来是能跑，但那是在
- * 语义上撒谎 —— 读代码的人会以为真的签了一个账号为 0 的 token。
- */
-export function newJti(): string {
-  return randomBytes(16).toString('hex');
-}
-
 export interface IssueTokenInput {
   /** 账号 id（mp_account.id） */
   accountId: string;
   /** 业务用户 id（link_user_id 优先，回退账号 id） */
   userId: string;
-  /** 账号类型标记，便于将来区分小程序/员工 */
-  type?: string;
-  /**
-   * 预生成的 jti（可选）。只有 refresh 轮换会用到：
-   * 那个 jti 必须**在轮换脚本执行之前**就定下来 ——
-   * 它要作为"这条链当前持有的 access token"原子地写进链元数据，
-   * 这样重放检测触发时才能把配对的 access token 一起拉黑。
-   * 不传则随机生成（登录、测试签发都走这条路径）。
-   */
-  jti?: string;
+  sessionId: string;
 }
 
-export function issueToken(input: IssueTokenInput): { token: string; expiresIn: number; jti: string } {
+export function issueToken(input: IssueTokenInput): { token: string; expiresIn: number } {
   const now = Math.floor(Date.now() / 1000);
-  const jti = input.jti ?? newJti();
   const payload: JwtPayload = {
     sub: input.accountId,
     uid: input.userId,
-    typ: input.type ?? 'mp',
-    jti,
+    typ: 'mp',
+    jti: randomBytes(16).toString('hex'),
+    sid: input.sessionId,
     iss: env.auth.issuer,
     iat: now,
     exp: now + env.auth.expireSeconds,
@@ -85,7 +67,7 @@ export function issueToken(input: IssueTokenInput): { token: string; expiresIn: 
   const body = b64url(JSON.stringify(payload));
   const signingInput = `${header}.${body}`;
 
-  return { token: `${signingInput}.${sign(signingInput)}`, expiresIn: env.auth.expireSeconds, jti };
+  return { token: `${signingInput}.${sign(signingInput)}`, expiresIn: env.auth.expireSeconds };
 }
 
 /**
@@ -123,6 +105,10 @@ export function verifyToken(token: string): JwtPayload {
   }
   if (typeof payload.sub !== 'string' || payload.sub === '') {
     throw AppError.unauthorized('登录凭证缺少账号标识，请重新登录');
+  }
+  if (payload.typ !== 'mp' || typeof payload.jti !== 'string' || !/^[a-f0-9]{32}$/.test(payload.jti)
+      || typeof payload.sid !== 'string' || !/^[A-Za-z0-9_-]{22}$/.test(payload.sid)) {
+    throw AppError.unauthorized('登录会话无效，请重新登录');
   }
 
   return payload;

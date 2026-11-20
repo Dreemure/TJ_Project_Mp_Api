@@ -19,7 +19,7 @@
  *   - 单进程模式回退到 `pid % 32`，配合 `MP_DATACENTER_ID` 区分不同部署。
  *
  * ⚠️ 返回**字符串**而不是 number：雪花 id 是 19 位十进制，超过
- * `Number.MAX_SAFE_INTEGER`(2^53≈9e15)。转成 number 会静默丢精度，
+ * `Number.MAX_SAFE_INTEGER`（2^53 − 1）。转成 number 可能丢失精度，
  * 表现为"插入成功但查不到"。数据库 BIGINT 列也应按字符串绑定。
  */
 
@@ -42,7 +42,7 @@ function resolveWorkerId(): bigint {
       return BigInt(parsed) & MAX_WORKER;
     }
   }
-  // 单进程模式：用 pid 散列。同一台机器上不同进程 pid 不同，5 bit 足够（最多 32 个进程不撞）
+  // 单进程默认使用 PID 对 32 取余。同一数据中心内的多个进程应显式配置不同 worker ID。
   return BigInt(process.pid % 32) & MAX_WORKER;
 }
 
@@ -62,10 +62,7 @@ let sequence = 0n;
 /**
  * 生成下一个 id（十进制字符串）。
  *
- * 时钟回拨的处理：**等待**而不是抛错或直接用旧时间戳。
- * 用旧时间戳会生成重复 id；抛错会让整个请求失败，而回拨通常只有几毫秒
- * （NTP 校时）。这里最多自旋等待 5ms，超过就抛错让上层重启进程 ——
- * 大幅回拨说明机器时钟出了严重问题，继续发号会污染数据。
+ * 时钟回拨不超过 5ms 时等待追平。回拨超过 5ms 时拒绝发号。
  */
 export function nextId(): string {
   let now = BigInt(Date.now() - EPOCH);

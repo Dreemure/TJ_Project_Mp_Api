@@ -5,10 +5,7 @@
  *   { code: int, msg: string, data: T, requestId: string }
  *   code = 200 表示成功（`ErrorInfo.Code.SUCCESS`），`msg = "OK"`。
  *
- * 为什么小程序端的后端要沿用 Java 的信封而不是用 REST 风格裸返回：
- *   同一个小程序前端（TJ_Project_Mp）将来可能同时对接 Java 网关与这个 Elysia 服务，
- *   两套响应格式会让 request.ts 里长出一堆分支判断。保持一致，
- *   前端只写一套解包逻辑，切换后端时零改动。
+ * 小程序通过 BFF 访问业务接口，客户端可以统一读取成功数据、错误信息和请求 ID。
  */
 import type { AppError } from './errors.js';
 

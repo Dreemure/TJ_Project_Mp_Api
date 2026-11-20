@@ -28,22 +28,21 @@ export const searchRoutes = new Elysia({ prefix: '/api/search', tags: ['搜索']
       ),
     {
       query: t.Object({
-        /** 搜索关键词。必填 —— 空关键词返回全表会让分页总数失去意义，见 service 注释 */
+        /** 搜索关键词。去除首尾空白后仍需包含内容。 */
         key: t.String({ minLength: 1, maxLength: 32 }),
         categoryId: t.Optional(t.String({ maxLength: 32 })),
         sort: t.Optional(t.String({ maxLength: 16, default: 'default' })),
         pageNo: t.Optional(t.Integer({ minimum: 1, maximum: 100_000, default: 1 })),
         pageSize: t.Optional(t.Integer({ minimum: 1, maximum: 50, default: env.business.pageSizeDefault })),
       }),
-      detail: { summary: '课程关键词搜索（复用 course 表 LIKE，见 docs/architecture.md 的取舍）' },
+      detail: { summary: '课程关键词搜索' },
     }
   )
   .get(
     '/hot',
     async ({ query, reply }) => {
       const list = await hotKeywords(query.limit ?? 10);
-      // 同时返回带权重的版本，前端做"字号随热度变化"的词云时用得上；
-      // 数量少、代价可忽略，比将来再加一个接口省事。
+      // 按需返回根据榜单名次计算的权重。
       const scored = query.withScore ? await hotKeywordScores(query.limit ?? 10) : undefined;
       return reply({ list, scored });
     },
@@ -52,6 +51,6 @@ export const searchRoutes = new Elysia({ prefix: '/api/search', tags: ['搜索']
         limit: t.Optional(t.Integer({ minimum: 1, maximum: 50, default: 10 })),
         withScore: t.Optional(t.Boolean({ default: false })),
       }),
-      detail: { summary: '热门搜索词（Redis 周榜，Redis 不可用时返回内置兜底词）' },
+      detail: { summary: '热门搜索词' },
     }
   );

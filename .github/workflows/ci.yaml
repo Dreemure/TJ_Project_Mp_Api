@@ -22,13 +22,9 @@
 #      两个 job 都启动 `scripts/mock-gateway.mjs`：BFF 把 Java 网关作为 critical
 #      readiness 依赖，但本仓库 CI 不 checkout Spring Cloud 主仓库。mock 只实现
 #      `/actuator/health`，其它路径返回 404，不伪造课程/订单/支付成功。
-#   6. 依赖审计**不阻断**：上游刚爆出的漏洞会让 `pnpm audit` 变红，与本次改动无关。
+#   6. 依赖审计以 high 为通过阈值，high 或 critical 项会让审计任务失败。
 #
-# ── ⚠️ CI 跑不到的（如实说明，不要假装覆盖了）────────────────────────────────
-#   `scripts/verify-api.mjs`（86 条断言：课程/订单/学习等真实读写）需要
-#   **完整业务库表**（`tj_course.course` 等），而那份 schema 在**另一个仓库**
-#   `TJ_Project_Api/db/schema.sql` 里。跨仓库 checkout 需要额外 token 与权限配置，
-#   本工作流不做这件事。跑法见文末注释。
+#   课程、订单与学习的真实业务读写需要通过 Java 集群联调。
 #
 # ── ⚠️ 平台约束（会直接影响这个文件能否工作）──────────────────────────────────
 #   本服务用 **typescript-native-bridge（tsgo）**，它按平台分发二进制，
@@ -123,6 +119,9 @@ jobs:
           else
             echo "::warning title=未见 TNB 横幅::类型检查没有打印 'TNB ACTIVE'，检查器可能不是 tsgo。"
           fi
+
+      - name: 校验 OpenAPI
+        run: pnpm run verify:openapi
 
   # ===========================================================================
   # 构建 + 产物完整性 / 语法校验
@@ -248,13 +247,7 @@ jobs:
           LIVE=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/health/live)
           test "$LIVE" = "200" || { echo "::error::/health/live 期望 200，实际 $LIVE"; exit 1; }
 
-          # /health 必须如实报告依赖状态（不能谎报 ok）
-          #
-          # ⚠️ 判定口径来自 src/routes/health.ts：
-          #      status = mysql.ok ? (redis.ok && migrations.ok ? 'ok' : 'degraded') : 'down'
-          #    MySQL 是关键依赖（课程/订单/账号都在它上面），**它挂了就是 down**；
-          #    Redis / 迁移未跑只算 degraded。
-          #    这里故意把两个依赖都打成不可用，所以期望的是 **down**（不是 degraded）。
+          # MySQL、Redis 或 Java 网关不可用时，/health 报告 down。
           HEALTH=$(curl -sS http://127.0.0.1:8080/health)
           echo "GET /health → $HEALTH"
           echo "$HEALTH" | grep -q '"status":"down"' || { echo "::error::依赖不可用时 /health 应报告 status=down"; exit 1; }
@@ -299,14 +292,7 @@ jobs:
     #    GitHub Actions 的**每一步都是独立的 shell**：在某一步里 `export` 的变量
     #    **不会**留到下一步（这与本地"一个终端里连着跑"完全不同）。
     #
-    #    第一版全写在"启动服务"步骤里，于是后面的脚本一个都拿不到。实测后果是
-    #    **两个看起来毫不相干的失败**：
-    #      · `verify-refresh.mjs` 自己要连 MySQL 去清理测试账号 → 缺 MYSQL_PASSWORD →
-    #        `Access denied for user 'root'@'172.17.0.1' (using password: NO)`
-    #      · `verify-ratelimit.mjs` 拿不到 `RATELIMIT_PROBE_PATH` → 退回默认的
-    #        `/api/course/list` → 空库返回 503 → 「放行数 == 阈值」等三条断言失败
-    #
-    #    一条"变量作用域"的错，表现成两处业务断言失败 —— 记在这里免得再去查第二遍。
+    #    verify-refresh.mjs 也需要这些 MySQL 配置来清理测试账号。
     env:
       # 期望的分发 worker 数：既用于启动服务，也用于后面断言 worker 数（单一来源）
       WEB_CONCURRENCY: '4'
@@ -403,12 +389,8 @@ jobs:
           #    （正常部署时由 Java 侧的 db/schema.sql 创建）。直接跑 migration 会以
           #    `ERROR 1049 (42000): Unknown database 'tj_user'` 失败。
           #
-          # ② **五个业务库都要建，哪怕只是空库**。`/health` 与 `/health/ready` 会
-          #    `pingMysql('course')`（`SELECT 1`），而 `src/config/env.ts` 里一共用到
-          #    五个库：tj_user / tj_course / tj_learning / tj_trade / tj_pay。
-          #    缺 tj_course 时 mysql.ok=false → status 变成 down →
-          #    下面"等 status:ok"的就绪判断会**永远等不到**，两个集成 job 全部卡死超时。
-          #    `SELECT 1` 只需要库能连上，不需要任何表，所以建空库就够。
+          # ② 健康检查连接 tj_user，并检查 mp_account 表。
+          #    其他空库沿用本地测试环境的库名，业务服务由 Java 网关提供。
           #
           # ⚠️ 排序规则必须与 Java 侧 `TJ_Project_Api/db/schema.sql` 一致：
           #    那边是 utf8mb4 / utf8mb4_0900_ai_ci，而本容器默认是 utf8mb4_unicode_ci
@@ -531,11 +513,6 @@ jobs:
 
     # ⚠️ 全部放 job 级 —— 原因见上面 integration-refresh 顶部的长注释：
     #    GitHub Actions 每一步是**独立 shell**，在某一步 export 的变量不会留到下一步。
-    #
-    #    这里尤其关键的是 `RATELIMIT_PROBE_PATH`：第一版它写在"启动服务"步骤里，
-    #    于是**跑脚本那一步拿不到**，脚本退回默认的 `/api/course/list` →
-    #    CI 的空库没有业务表 → 返回 503 → 三条断言失败。
-    #    实测日志：`并发打 18 次 /api/course/list?pageSize=1 → {"429":6,"503":12}`
     env:
       WEB_CONCURRENCY: '4'
       MP_PORT_SHARING: proxy
@@ -561,20 +538,6 @@ jobs:
       REDIS_HOST: 127.0.0.1
       REDIS_PORT: '6379'
       GATEWAY_BASE_URL: http://127.0.0.1:10010
-
-      # ⚠️ 把"读接口"那一档的探测端点换成**不碰业务表**的那条。
-      #
-      #    原因：CI 只建了空库（`SELECT 1` 够用，但没有 tj_course.course 这类业务表），
-      #    而脚本默认的 /api/course/list 会查表 → 返回 **503** →
-      #    「放行数 == 阈值」「429 不是 500/503」这些断言必然失败。
-      #    那种失败的原因是**业务处理器没数据**，不是限流器行为不对
-      #    （限流器那侧 429 / Retry-After / 多 worker 共享计数全是对的）——
-      #    会把人往完全错误的方向引。
-      #
-      #    换端点**不改变这条用例在测什么**：`src/middleware/ratelimit.ts` 的
-      #    `classify()` 按**方法**分档（GET/HEAD/OPTIONS → 'read'），
-      #    所以任意 GET 都落在同一个 read 档上。
-      RATELIMIT_PROBE_PATH: /api/search/hot?limit=3
 
     steps:
       - name: 检出代码
@@ -613,11 +576,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          # 必须先建五个库 —— 原因见上面 integration-refresh 同名步骤的长注释：
-          #   ① migration 只 `USE tj_user`、不建库；
-          #   ② `/health` 会 ping tj_course，库不存在时 mysql.ok=false → status=down
-          #      → 下面等 `status:ok` 的就绪判断永远等不到。
-          # 排序规则要与 Java 侧 schema.sql 一致（谁先建谁定调）。
+          # 先创建迁移和健康检查使用的 tj_user。测试库的排序规则与 Java 侧一致。
           docker exec ci-mysql mysql -uroot -proot -e '
             CREATE DATABASE IF NOT EXISTS `tj_user`     DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
             CREATE DATABASE IF NOT EXISTS `tj_course`   DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
@@ -655,8 +614,6 @@ jobs:
         run: |
           set -e
           # 所有环境变量都来自 job 级 env（见本 job 顶部的说明）。
-          # ⚠️ 其中 RATELIMIT_PROBE_PATH 必须在这里也能被**脚本那一步**看到 ——
-          #    这正是从"步骤内 export"改成"job 级 env"的原因。
 
           nohup node dist/index.js > /tmp/server.log 2>&1 &
           echo $! > /tmp/server.pid
@@ -706,7 +663,7 @@ jobs:
           pnpm-version: ${{ env.PNPM_VERSION }}
 
       - name: pnpm audit
-        run: pnpm audit --audit-level=high
+        run: pnpm audit --registry=https://registry.npmjs.org --audit-level=high
 
   # ===========================================================================
   # 汇总检查

@@ -107,7 +107,7 @@ async function main() {
       }
 
       const login = await api(BASE, '/api/auth/wx-login', { method: 'POST', body: { code: MOCK_CODE } });
-      note(`POST /api/auth/wx-login -> HTTP ${login.status} ${login.text.slice(0, 220)}`);
+      note(`POST /api/auth/wx-login -> HTTP ${login.status}`);
       check('微信登录成功（走的是真实 code2session → 建号 → 签发链路）', login.status === 200, login.text.slice(0, 300));
 
       const tokens = tokensOf(login);
@@ -148,7 +148,7 @@ async function main() {
           method: 'POST',
           body: { refreshToken: tokens.refreshToken },
         });
-        note(`POST /api/auth/refresh -> HTTP ${refreshed.status} ${refreshed.text.slice(0, 220)}`);
+        note(`POST /api/auth/refresh -> HTTP ${refreshed.status}`);
         check('用 refresh 换新 token 成功', refreshed.status === 200, refreshed.text.slice(0, 300));
         const next = tokensOf(refreshed);
         check('返回了新的访问令牌（与旧的不是同一个）', typeof next.token === 'string' && next.token !== tokens.token);
@@ -182,7 +182,7 @@ async function main() {
 
         const accessAfterReplay = await api(BASE, '/api/auth/me', { token: next.token });
         check(
-          '配对的访问令牌也被拉黑（残余窗口被压到 0，而不是等它自然过期）',
+          '会话撤销后，尚未过期的访问令牌也失效',
           accessAfterReplay.status === 401,
           `HTTP ${accessAfterReplay.status}`
         );
@@ -219,7 +219,7 @@ async function main() {
     }
 
     // ==================== 5) 登出吊销 ====================
-    section('5) 登出：refresh 会话必须被吊销（老实现只拉黑了 access token）');
+    section('5) 登出：撤销会话及其访问和刷新凭证');
     {
       // 5.1 带 refreshToken 登出：只吊销这一条链
       const loginA = await api(BASE, '/api/auth/wx-login', { method: 'POST', body: { code: MOCK_CODE } });
@@ -228,19 +228,28 @@ async function main() {
       const b = tokensOf(loginB);
       check('同一账号存在两条会话链（模拟两台设备）', loginA.status === 200 && loginB.status === 200);
 
+      const refreshA = await api(BASE, '/api/auth/refresh', {
+        method: 'POST',
+        body: { refreshToken: a.refreshToken },
+      });
+      check('设备 A 成功刷新', refreshA.status === 200, `HTTP ${refreshA.status}`);
+      const currentA = tokensOf(refreshA);
+
       const logout = await api(BASE, '/api/auth/logout', {
         method: 'POST',
-        token: a.token,
+        token: currentA.token,
         body: { refreshToken: a.refreshToken },
       });
       note(`POST /api/auth/logout（带 refreshToken）-> HTTP ${logout.status} ${logout.text.slice(0, 200)}`);
       check('登出成功', logout.status === 200, logout.text.slice(0, 200));
       check('登出响应说明了吊销范围（便于排查）', logout.json?.data?.refreshRevoked?.mode === 'chain', JSON.stringify(logout.json?.data));
 
-      const aAfter = await api(BASE, '/api/auth/refresh', { method: 'POST', body: { refreshToken: a.refreshToken } });
+      const aAfter = await api(BASE, '/api/auth/refresh', { method: 'POST', body: { refreshToken: currentA.refreshToken } });
       check('被登出那条链的 refresh 立刻失效', aAfter.status === 401, `HTTP ${aAfter.status}`);
+      const earlierAccess = await api(BASE, '/api/auth/me', { token: a.token });
+      check('同一会话在刷新前签发的 access token 也失效', earlierAccess.status === 401, `HTTP ${earlierAccess.status}`);
       const bAfter = await api(BASE, '/api/auth/refresh', { method: 'POST', body: { refreshToken: b.refreshToken } });
-      check('另一台设备的链**不受影响**（登出单条会话不该误伤）', bAfter.status === 200, `HTTP ${bAfter.status} ${bAfter.text.slice(0, 160)}`);
+      check('另一台设备仍可刷新', bAfter.status === 200, `HTTP ${bAfter.status}`);
 
       // 5.2 不带 body 登出（老客户端 / verify-api.mjs 的调用方式）：必须仍然 200，且吊销全部会话
       const loginC = await api(BASE, '/api/auth/wx-login', { method: 'POST', body: { code: MOCK_CODE } });

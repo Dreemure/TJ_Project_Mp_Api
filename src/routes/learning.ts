@@ -7,11 +7,24 @@ import { Elysia, t } from 'elysia';
 import { contextPlugin } from '../middleware/context.js';
 import { env } from '../config/env.js';
 import { authGuard } from '../middleware/auth.js';
-import { courseProgress, myCourses, reportProgress } from '../bff/learning.js';
+import { courseProgress, getPlaybackUrl, myCourses, reportProgress } from '../bff/learning.js';
+
+const snowflakeId = t.String({ pattern: '^[0-9]{1,19}$' });
 
 export const learningRoutes = new Elysia({ prefix: '/api/learning', tags: ['学习'] })
   .use(contextPlugin)
   .use(authGuard)
+  .get(
+    '/playback/:courseId/:sectionId',
+    async ({ params, userId, reply, set }) => {
+      set.headers['cache-control'] = 'no-store';
+      return reply(await getPlaybackUrl(userId, params.courseId, params.sectionId));
+    },
+    {
+      params: t.Object({ courseId: snowflakeId, sectionId: snowflakeId }),
+      detail: { summary: '获取已报名视频或试看小节的临时播放地址' },
+    }
+  )
   .get(
     '/my-courses',
     async ({ query, userId, reply }) =>
@@ -36,7 +49,7 @@ export const learningRoutes = new Elysia({ prefix: '/api/learning', tags: ['学�
     '/progress/:courseId',
     async ({ params, userId, reply }) => reply(await courseProgress(userId, params.courseId)),
     {
-      params: t.Object({ courseId: t.String({ minLength: 1, maxLength: 32 }) }),
+      params: t.Object({ courseId: snowflakeId }),
       detail: { summary: '某门课的学习进度明细（含每个小节看到第几秒）' },
     }
   )
@@ -54,8 +67,8 @@ export const learningRoutes = new Elysia({ prefix: '/api/learning', tags: ['学�
       ),
     {
       body: t.Object({
-        courseId: t.String({ minLength: 1, maxLength: 32 }),
-        sectionId: t.String({ minLength: 1, maxLength: 32 }),
+        courseId: snowflakeId,
+        sectionId: snowflakeId,
         /** 视频当前播放到第几秒 */
         moment: t.Integer({ minimum: 0, maximum: 24 * 3600 }),
         /** 是否看完。⚠️ 服务端只会把它从 false 变 true，不会反向覆盖（见 service 注释） */

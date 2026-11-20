@@ -14,39 +14,23 @@ Java 的业务表。
 
 ---
 
-## 一、30 秒跑起来
+## 一、启动与验证
 
-```bash
+BFF 随后端的 [Kubernetes 部署](../TJ_Project_Api/docs/kubernetes-deployment.md) 启动。集群的 Job 自动创建 `mp_account` 表，配置由 `mp-api-config` 和 `mp-api-secret` 提供。访问 BFF 时先转发端口：
+
+~~~powershell
+kubectl -n tj port-forward svc/tj-mp-api 8080:8080
+~~~
+
+另开终端查看 `http://localhost:8080/health/ready`。开发 BFF 代码时可使用 `pnpm run dev`，通过端口转发连接学习集群的 MySQL、专用 Redis 和网关，并按 [.env.example](.env.example) 配置本地环境。 `JWT_SECRET` 至少 32 字符，`GATEWAY_JWT_PRIVATE_KEY_PATH` 指向与 auth 公钥配对的私钥。
+
+~~~bash
 pnpm install
-cp .env.example .env          # Windows: copy .env.example .env
-#  ⚠️ .env 里 JWT_SECRET 必填（至少 32 字符），留空服务会**拒绝启动**
-node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"   # 生成一个填进去
+pnpm run verify:openapi
+node scripts/verify-cluster.mjs
+~~~
 
-# BFF 自身依赖（MySQL 8 / Redis 7）
-docker compose -f ../TJ_Project_Api/docker/docker-compose.yaml up -d tj-mysql tj-mp-redis
-
-# 同时启动 Java 网关、auth/user/course/learning/trade/pay/search 服务。
-# BFF 的业务请求全部经 GATEWAY_BASE_URL 转发。
-
-# 建本服务自己的 mp_account 表（不改 Java 侧结构）
-# ⚠️ Windows 下 PowerShell 的 `<` 重定向会把 UTF-8 当 ANSI 读、中文会乱码入库，
-#    用 cmd 包一层，或改用 MySQL 客户端手动 source
-cmd /c "docker exec -i tj-mysql mysql -uroot -proot --default-character-set=utf8mb4 < db/migrations/001_mp_tables.sql"
-pnpm run build
-pnpm run start                # cluster 多进程启动
-```
-
-验证：
-
-```bash
-node scripts/verify-cluster.mjs    # 健康检查 + 多 worker 分发 + 错误路径（不需要登录）
-pnpm run verify:openapi            # 校验 Apifox OpenAPI 文件
-# 全业务冒烟需要 Java 端完整启动，并挂载 auth 私钥供 BFF 签发短 TTL 下游 token。
-```
-
-已有本地 `.env` 时，把 `REDIS_PORT` 改为 `6380` 后重启 BFF。新实例从空库启动，使用旧刷新令牌的客户端需要重新登录。有真实用户的环境切换时，需要同时轮换 BFF 的 `JWT_SECRET`，让切换前签发的访问令牌立即失效。
-
-`verify-cluster.mjs` 不需要登录；全业务验证需要 Java 领域服务和网关同时就绪。
+多 worker 验证需要用多 worker 模式启动开发实例。小程序完整业务验证还需要 Java 服务和合法微信凭据。
 
 ---
 
@@ -110,8 +94,8 @@ pnpm run verify:openapi            # 校验 Apifox OpenAPI 文件
 | `REDIS_*` | 否 | 本机默认 `127.0.0.1:6380`，Kubernetes 使用 `tj-mp-redis:6379` |
 | `AIGC_QUEUE_*` | 否 | AI 文字回复共用队列，默认并发 4、等待 32、最多等 4 秒。所有 BFF 实例使用相同配置 |
 | `GATEWAY_BASE_URL` | 否 | Java 网关地址，默认 `http://127.0.0.1:10010` |
-| `GATEWAY_JWT_PRIVATE_KEY_PATH` | **是** | auth-service 当前 RS256 私钥；BFF 只用于签发短 TTL 下游 token |
-| `GATEWAY_JWT_ISSUER` | 否 | 默认 `tj-auth`，必须与 Java auth 配置一致 |
+| `GATEWAY_JWT_PRIVATE_KEY_PATH` | **是** | BFF 专用 RS256 私钥。K8s 从 `mp-gateway-signing-key` 挂载 |
+| `GATEWAY_JWT_ISSUER` | 否 | 固定使用网关认可的 `tj-mp-gateway` |
 | `GATEWAY_TOKEN_TTL_SECONDS` | 否 | 下游 token TTL，默认 300 秒，前端不可见 |
 | `WX_MINIAPP_APPID` / `WX_MINIAPP_SECRET` | 否 | 不填**不影响启动**；打微信登录会得到"服务端未配置微信凭据"的明确 503 |
 | `PAGE_SIZE_*` / `ORDER_PAY_TIMEOUT_MINUTES` / `MP_USER_AUTO_CREATE` | 否 | 业务阈值，都能在 `.env` 里调 |
@@ -158,7 +142,7 @@ pnpm run verify:openapi            # 校验 Apifox OpenAPI 文件
 | POST | `/refresh` | 用 `refreshToken` 换新的一对（**一次性轮换**；同一个用第二次 → 判定重放 → **吊销整条会话链**） |
 | GET | `/config-status` | 前端预检：微信/支付凭据配了没、两种 token 的有效期 |
 | GET | `/me` 🔒 | 当前账号 |
-| POST | `/logout` 🔒 | 拉黑当前 access token + **吊销 refresh 会话**（不带 `refreshToken` 时吊销该账号全部会话） |
+| POST | `/logout` 🔒 | 按已验签的会话 ID 撤销登录。带 `refreshToken` 时退出当前会话，省略时退出该账号全部会话 |
 | GET | `/accounts/:accountId` 👤 | 按 id 查账号状态（**运维排查用**，只返回 4 个非敏感字段） |
 
 > ⚠️ 前端并发 401 必须**单飞**（同一时刻只发一次刷新），否则自己把自己踢下线 ——
@@ -313,7 +297,7 @@ node scripts/verify-refresh.mjs http://127.0.0.1:8080
 #   服务端要把阈值调小（RATE_LIMIT_READ_PER_MINUTE=12 等，见文件头）
 node scripts/verify-ratelimit.mjs http://127.0.0.1:8080            # 第 1~3 节
 #   Redis 故障策略要单独跑（脚本不会替你去停 Redis）：
-#   docker stop <redis> ; node scripts/verify-ratelimit.mjs --only=4 ; docker start <redis>
+#   在独立测试环境暂停 tj-mp-redis 工作负载，从本机运行脚本的 --only=4，再恢复 Redis。
 ```
 
 `verify-refresh.mjs` 会写一行 mock `mp_account`（`openid=mock-openid-verify-refresh`）并在结束时删除。

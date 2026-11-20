@@ -2,7 +2,7 @@
  * 个人资料 BFF。
  *
  * MP 自己的昵称/头像等字段属于小程序账号域，保留在 mp_account；
- * 已关联 Java 学员账号时，通过 tj-user 读取主账号档案，不再直接读 user_detail。
+ * 已关联 Java 账号时，通过 tj-user 读取主账号档案。
  */
 import type { RowDataPacket } from 'mysql2/promise';
 import { execute, type SqlParam } from '../db/mysql.js';

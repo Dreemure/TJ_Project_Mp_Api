@@ -161,14 +161,34 @@ export async function createOrder(
   userId: string,
   courseIds: string[],
 ): Promise<{ order: OrderView; needPay: boolean }> {
-  const uniqueIds = [...new Set(courseIds.filter((id) => id.trim() !== ''))];
-  if (uniqueIds.length === 0) throw AppError.badRequest('请至少选择一门课程');
+  const uniqueIds = [...new Set(courseIds.map((id) => id.trim()))];
+  if (!uniqueIds.length || uniqueIds.some((id) => !/^\d{1,19}$/.test(id))) {
+    throw AppError.badRequest('请至少选择一门有效课程');
+  }
+
+  const lessons = await Promise.all(uniqueIds.map((courseId) => gatewayRequest<unknown>(
+    `/learning/v2/lessons/${courseId}/valid`,
+    { userId },
+  )));
+  if (lessons.some((id) => toId(id) !== '')) throw AppError.conflict('所选课程已报名，请返回调整');
 
   const confirm = await gatewayRequest<JavaOrderConfirm>('/trade/v2/orders/prePlaceOrder', {
     userId,
     query: { courseIds: uniqueIds.join(',') },
   });
   if (!confirm?.orderId) throw AppError.dependency('Java 预下单未返回订单 id');
+
+  if (confirm.totalAmount != null && Number(confirm.totalAmount) === 0) {
+    const courseId = uniqueIds[0];
+    if (uniqueIds.length !== 1) throw AppError.badRequest('免费课程请逐门报名');
+
+    const enrolled = await gatewayRequest<JavaPlaceOrderResult>(`/trade/v2/orders/freeCourse/${courseId}`, {
+      method: 'POST',
+      userId,
+    });
+    if (!enrolled?.orderId) throw AppError.dependency('报名接口未返回订单编号');
+    return { order: await getOrder(userId, toId(enrolled.orderId)), needPay: false };
+  }
 
   const placed = await gatewayRequest<JavaPlaceOrderResult>('/trade/v2/orders/placeOrder', {
     method: 'POST',

@@ -48,6 +48,11 @@ interface JavaFullCourse {
   teacherIds?: Array<string | number>;
 }
 
+interface JavaCourseOverview {
+  introduce?: string;
+  usePeople?: string;
+}
+
 interface JavaCatalogue {
   id?: string | number;
   name?: string;
@@ -118,6 +123,9 @@ export interface CourseDetailView extends CourseCardView {
   teachers: Array<{ id: string; name: string; icon: string | null; intro: string | null }>;
   catalogues: CatalogueNode[];
   purchased: boolean;
+  introduction: string;
+  audience: string;
+  validMonths: number | null;
 }
 
 export interface CourseListResult {
@@ -370,7 +378,12 @@ export async function getCourseDetail(
     userId: gatewayUserId(userId),
   }).catch(() => undefined);
 
-  const categories = await fetchAllCategories();
+  const [categories, overview] = await Promise.all([
+    fetchAllCategories(),
+    gatewayRequest<JavaCourseOverview>(`/course/v2/courses/baseInfo/${courseId}`, {
+      userId: gatewayUserId(userId),
+    }).catch(() => null),
+  ]);
   const categoryName = (id: unknown) =>
     categories.find((item) => item.id === toId(id))?.name ?? null;
 
@@ -407,6 +420,9 @@ export async function getCourseDetail(
     teachers,
     catalogues,
     purchased,
+    introduction: overview?.introduce ?? '',
+    audience: overview?.usePeople ?? '',
+    validMonths: toNumber(course.validDuration) || null,
   };
 }
 

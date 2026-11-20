@@ -36,6 +36,12 @@ interface JavaLearningLessonDetail {
   records?: JavaLearningRecord[];
 }
 
+interface JavaVideoSection {
+  courseId?: string | number;
+  mediaId?: string | number;
+  trailer?: boolean;
+}
+
 export interface MyCourseView {
   lessonId: string;
   courseId: string;
@@ -99,19 +105,20 @@ function isPast(dateTime: string | null | undefined): boolean {
 function mapMyCourse(lesson: JavaLesson): MyCourseView {
   const learned = toNumber(lesson.learnedSections);
   const total = toNumber(lesson.sections);
+  const status = toNumber(lesson.status);
   return {
     lessonId: toId(lesson.id),
     courseId: toId(lesson.courseId),
     courseName: lesson.courseName ?? '',
     coverUrl: lesson.courseCoverUrl ?? '',
-    status: toNumber(lesson.status),
+    status,
     learnedSections: learned,
     totalSections: total,
     progressPercent: percent(learned, total),
     latestSectionId: null,
     latestLearnTime: null,
     expireTime: lesson.expireTime ?? null,
-    expired: isPast(lesson.expireTime),
+    expired: status === 3 || isPast(lesson.expireTime),
   };
 }
 
@@ -138,7 +145,7 @@ export async function myCourses(
 }
 
 async function getLesson(userId: string, courseId: string): Promise<JavaLesson> {
-  const lesson = await gatewayRequest<JavaLesson>(`/learning/v2/lessons/${courseId}`, {
+  const lesson = await gatewayRequest<JavaLesson>(`/learning/v2/lessons/${encodeURIComponent(courseId)}`, {
     userId,
   });
   if (!lesson?.id) throw AppError.forbidden('你还没有购买该课程');
@@ -147,16 +154,58 @@ async function getLesson(userId: string, courseId: string): Promise<JavaLesson> 
 
 async function getRecords(userId: string, courseId: string): Promise<JavaLearningLessonDetail> {
   return gatewayRequest<JavaLearningLessonDetail>(
-    `/learning/v2/learning-records/course/${courseId}`,
+    `/learning/v2/learning-records/course/${encodeURIComponent(courseId)}`,
     { userId },
   );
 }
 
+async function getVideoSection(
+  userId: string,
+  courseId: string,
+  sectionId: string,
+): Promise<JavaVideoSection> {
+  const section = await gatewayRequest<JavaVideoSection>(
+    `/course/v2/course/section/${encodeURIComponent(sectionId)}`,
+    { userId },
+  );
+  if (!section || toId(section.courseId) !== courseId) {
+    throw AppError.notFound('该课程中没有这个视频小节');
+  }
+  return section;
+}
+
+export async function getPlaybackUrl(
+  userId: string,
+  courseId: string,
+  sectionId: string,
+): Promise<{ mediaUrl: string }> {
+  const section = await getVideoSection(userId, courseId, sectionId);
+  if (!section.mediaId || String(section.mediaId) === '0') {
+    throw AppError.notFound('这个小节暂未上传视频');
+  }
+  if (section.trailer !== true) {
+    const lessonId = await gatewayRequest<string | number | null>(
+      `/learning/v2/lessons/${encodeURIComponent(courseId)}/valid`,
+      { userId },
+    );
+    if (!lessonId || String(lessonId) === '0') {
+      throw AppError.forbidden('请报名课程或确认学习有效期后再播放');
+    }
+  }
+
+  const video = await gatewayRequest<{ mediaUrl?: string }>('/media/v2/medias/signature/play', {
+    userId,
+    query: { sectionId },
+  });
+  if (!video?.mediaUrl || !/^https?:\/\//i.test(video.mediaUrl)) {
+    throw AppError.dependency('视频地址暂不可用，请稍后重试');
+  }
+  return { mediaUrl: video.mediaUrl };
+}
+
 export async function courseProgress(userId: string, courseId: string): Promise<CourseProgressView> {
-  const [lesson, detail] = await Promise.all([
-    getLesson(userId, courseId),
-    getRecords(userId, courseId),
-  ]);
+  const lesson = await getLesson(userId, courseId);
+  const detail = await getRecords(userId, courseId);
   const learnedSections = toNumber(lesson.learnedSections);
   const totalSections = toNumber(lesson.sections);
   return {
@@ -166,11 +215,9 @@ export async function courseProgress(userId: string, courseId: string): Promise<
     learnedSections,
     totalSections,
     progressPercent: percent(learnedSections, totalSections),
-    latestSectionId: detail.latestSectionId === null || detail.latestSectionId === undefined
-      ? null
-      : toId(detail.latestSectionId),
+    latestSectionId: toId(detail?.latestSectionId) || null,
     expireTime: lesson.expireTime ?? null,
-    sections: (detail.records ?? []).map((record) => ({
+    sections: (detail?.records ?? []).map((record) => ({
       sectionId: toId(record.sectionId),
       moment: toNumber(record.moment),
       finished: record.finished === true,
@@ -187,14 +234,19 @@ export async function reportProgress(input: {
   moment: number;
   finished: boolean;
 }): Promise<ReportProgressResult> {
-  const lesson = await getLesson(input.userId, input.courseId);
-  if (isPast(lesson.expireTime)) throw AppError.forbidden('该课程已过学习有效期');
+  const [lesson] = await Promise.all([
+    getLesson(input.userId, input.courseId),
+    getVideoSection(input.userId, input.courseId, input.sectionId),
+  ]);
+  if (toNumber(lesson.status) === 3 || isPast(lesson.expireTime)) {
+    throw AppError.forbidden('该课程已过学习有效期');
+  }
 
   const moment = Math.max(0, Math.trunc(input.moment));
   // Java 学习服务用“观看时长达到总时长一半”判定学完。BFF 不持有小节时长，
   // 因而用明确的 moment/duration 关系表达 finished 语义。
   const duration = input.finished ? Math.max(1, moment) : Math.max(1, moment * 2 + 1);
-  await gatewayRequest<void>('/learning/v2/learning-records', {
+  const saveRecord = () => gatewayRequest<void>('/learning/v2/learning-records', {
     method: 'POST',
     userId: input.userId,
     body: {
@@ -207,13 +259,20 @@ export async function reportProgress(input: {
     },
   });
 
-  const [updatedLesson, detail] = await Promise.all([
-    getLesson(input.userId, input.courseId),
-    getRecords(input.userId, input.courseId),
-  ]);
+  const findCurrentRecord = async () => {
+    const detail = await getRecords(input.userId, input.courseId);
+    return detail?.records?.find((record) => toId(record.sectionId) === input.sectionId);
+  };
+  await saveRecord();
+  let current = await findCurrentRecord();
+  // Java may create the first video record without evaluating completion.
+  if (input.finished && moment > 0 && current?.finished === false) {
+    await saveRecord();
+    current = await findCurrentRecord();
+  }
+  const updatedLesson = await getLesson(input.userId, input.courseId);
   const learnedSections = toNumber(updatedLesson.learnedSections);
   const totalSections = toNumber(updatedLesson.sections);
-  const current = (detail.records ?? []).find((record) => toId(record.sectionId) === input.sectionId);
 
   return {
     sectionId: input.sectionId,

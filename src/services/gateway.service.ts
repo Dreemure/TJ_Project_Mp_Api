@@ -76,7 +76,14 @@ export async function gatewayRequest<T>(
   let payload: ApiEnvelope<T> | T | null = null;
   if (response.text.trim() !== '') {
     try {
-      payload = JSON.parse(response.text) as ApiEnvelope<T> | T;
+      payload = JSON.parse(response.text, (_key, value: unknown, context?: { source?: string }) => {
+        // 保留 Java Long 的原始数字串，避免购物车和订单 ID 超出 JS 安全整数后失真。
+        if (typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value)
+          && context?.source && /^-?\d+$/.test(context.source)) {
+          return context.source;
+        }
+        return value;
+      }) as ApiEnvelope<T> | T;
     } catch (e) {
       logger.error('Java 网关返回非 JSON 响应', {
         path,

@@ -42,14 +42,13 @@ interface ListenCallbackServerInfo {
  * 等待服务**真正开始监听**，并返回真实监听端口。
  *
  * ── 为什么必须轮询，不能直接用回调参数 ──
- * 实测摸清了 @elysia/node 1.4.6 的行为（当时的复现脚本 `scripts/probe-listen-callback.mjs`
- * 已随"移除脚本"一并删掉，但结论保留 —— 它记录的是适配器行为，不随脚本消失）：
+ * Node 适配器的监听回调可能早于实际绑定：
  *   1. `listen(options, callback)` 的 callback 是**同步**调用的 ——
  *      适配器刚构造完底层 server 就回调，此时 socket **还没绑定**，
  *      `address()` 返回 `null`；
  *   2. 回调参数里的 `port` 来自 `server.options.port`，
  *      传 `port: 0`（随机端口）时它**就是 0**，不是内核分配的那个端口；
- *   3. 大约 10ms 后 `address()` 才会返回 `{ address, family, port }`。
+ *   3. 绑定成功后 `address()` 才返回实际地址和端口。
  *
  * 所以：轮询 `raw.node.server.address()`，拿到非 0 端口才算"起来了"。
  * 顺带得到一个额外好处 —— 这同时**验证了监听真的成功**。

@@ -45,23 +45,10 @@ const ONLY = (() => {
 const shouldRun = (n) => ONLY === null || ONLY.includes(n);
 
 /**
- * 用来打"读接口"那一档的探测端点。
- *
- * <p>默认是 `/api/course/list` —— 它是一条典型的业务读接口，本地跑最直观。
- * 但它会查 `tj_course.course`：**在没有业务表的环境里（例如只跑本仓库 migration 的
- * CI）它会返回 503**，于是"放行数 == 阈值"这类断言全部失败 ——
- * 而失败的原因是**业务处理器**没数据，不是限流器行为不对（限流器那侧 429、
- * Retry-After、多 worker 共享计数全是对的）。那种失败会把人引向错误的方向。</p>
- *
- * <p>所以这里留一个出口：`RATELIMIT_PROBE_PATH`。**默认值不变**，
- * 正常本地验证不受影响；需要脱离业务表跑时（CI 就是这种情况）换成一条
- * 不碰数据库的 GET 即可。</p>
- *
- * <p>⚠️ 换端点不会改变这条用例在测什么：`src/middleware/ratelimit.ts` 的 `classify()`
- * 是按**方法**分档的（`method === 'GET' || 'HEAD' || 'OPTIONS'` → `'read'`），
- * 所以任意 GET 都落在同一个 read 档上。</p>
+ * 默认探测读取 BFF 自身配置的 GET 接口，隔离 Java 网关和业务数据的影响。
+ * 本地验证可用 RATELIMIT_PROBE_PATH 指定其他走读档且能稳定返回 200 的 GET 路径。
  */
-const READ_PROBE = process.env.RATELIMIT_PROBE_PATH?.trim() || '/api/course/list?pageSize=1';
+const READ_PROBE = process.env.RATELIMIT_PROBE_PATH?.trim() || '/api/auth/config-status';
 
 /** 固定口令：用来把"测试用的假微信"与真实 code2session 区分开（本脚本不需要它成功登录） */
 function resolveCode() {
@@ -228,11 +215,7 @@ async function main() {
         );
         check('仍然带 Retry-After（告诉客户端可以稍后重试）', Number(r.header['retry-after']) > 0, r.header['retry-after']);
       } else {
-        const results = await Promise.all([
-          api(BASE, READ_PROBE),
-          api(BASE, '/api/search/hot?limit=3'),
-          api(BASE, '/api/course/categories/tree'),
-        ]);
+        const results = await Promise.all(Array.from({ length: 3 }, () => api(BASE, READ_PROBE)));
         const statuses = results.map((r) => r.status);
         note(`Redis 不可用 + failMode=open → 状态码 ${JSON.stringify(statuses)}`);
         check(

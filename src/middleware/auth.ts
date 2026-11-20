@@ -8,19 +8,19 @@
  *
  * 校验顺序（便宜的先做）：
  *   1. 取 Authorization 头（本地操作，几乎零成本）
- *   2. 验签 + 校验过期（HMAC，微秒级）
- *   3. 查 Redis 吊销名单（一次网络往返）
+ *   2. 验签并校验过期时间
+ *   3. 查 Redis 会话归属和存续状态
  *   4. 查账号（一次索引查询，顺便拿到 openid 等支付要用的字段）
  *
  * 为什么第 4 步要查库而不是只信 token 里的信息：
  *   账号可能已被禁用（status=0），而 token 还没过期。
- *   只信 token 的话，一个被封的账号可以继续用 7 天。
- *   代价是每个受保护请求多一次主键查询 —— 这是值得的。
+ *   每次读取账号状态可在访问令牌过期前拦截已禁用账号。
  */
 import { Elysia } from 'elysia';
 import { AppError } from '../utils/errors.js';
 import { extractBearer, verifyToken } from '../utils/jwt.js';
-import { getAccount, isTokenRevoked, resolveUserId, type AccountView } from '../services/auth.service.js';
+import { getAccount, resolveUserId, type AccountView } from '../services/auth.service.js';
+import { peekChainAccountId } from '../services/token.service.js';
 
 /**
  * ⚠️ 这里必须是 `type` 而不是 `interface`。
@@ -33,8 +33,7 @@ export type AuthContext = {
   account: AccountView;
   /** 业务 user id（= link_user_id ?? account.id），业务表都用它 */
   userId: string;
-  /** token 的唯一 id，登出时要用 */
-  jti: string;
+  sessionId: string;
 };
 
 export const authGuard = new Elysia({ name: 'mp/auth-guard' }).resolve(
@@ -47,13 +46,13 @@ export const authGuard = new Elysia({ name: 'mp/auth-guard' }).resolve(
 
     const payload = verifyToken(token);
 
-    if (await isTokenRevoked(payload.jti)) {
+    if ((await peekChainAccountId(payload.sid)) !== payload.sub) {
       throw AppError.unauthorized('登录已失效，请重新登录');
     }
 
     const account = await getAccount(payload.sub);
 
-    return { account, userId: resolveUserId(account), jti: payload.jti };
+    return { account, userId: resolveUserId(account), sessionId: payload.sid };
   }
 );
 
@@ -68,16 +67,16 @@ export const authGuard = new Elysia({ name: 'mp/auth-guard' }).resolve(
  */
 export const optionalAuth = new Elysia({ name: 'mp/optional-auth' }).resolve(
   { as: 'scoped' },
-  async ({ request }): Promise<{ account: AccountView | null; userId: string | null; jti: string | null }> => {
+  async ({ request }): Promise<{ account: AccountView | null; userId: string | null }> => {
     const token = extractBearer(request.headers.get('authorization'));
-    if (!token) return { account: null, userId: null, jti: null };
+    if (!token) return { account: null, userId: null };
     try {
       const payload = verifyToken(token);
-      if (await isTokenRevoked(payload.jti)) return { account: null, userId: null, jti: null };
+      if ((await peekChainAccountId(payload.sid)) !== payload.sub) return { account: null, userId: null };
       const account = await getAccount(payload.sub);
-      return { account, userId: resolveUserId(account), jti: payload.jti };
+      return { account, userId: resolveUserId(account) };
     } catch {
-      return { account: null, userId: null, jti: null };
+      return { account: null, userId: null };
     }
   }
 );

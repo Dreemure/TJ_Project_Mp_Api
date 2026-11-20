@@ -1,12 +1,8 @@
 /**
  * BFF -> Java 网关的短 TTL access token。
  *
- * 小程序用户持有的是 BFF 自己签发的 HS256 token；Java 网关只认 auth-service
- * 签发的 RS256 token。这里使用 auth 的私钥为当前小程序用户签发一个仅用于
- * 服务端转发的短 TTL token，前端永远看不到它。
- *
- * 生产环境应优先改为 auth-service 内部的 BFF token exchange，并限制网络访问。
- * 当前实现保持 Java 网关与业务代码不变，私钥只挂载到 tj-mp-api Pod。
+ * 小程序客户端持有 BFF 自己验证的 HS256 token。BFF 用独立 RS256 私钥
+ * 给 Java 网关签发短期学员委托凭证，该凭证只在服务端传递。
  */
 import { createSign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -35,7 +31,7 @@ function loadPrivateKey(): string {
   } catch (e) {
     throw AppError.notConfigured(
       `BFF 下游签名私钥不可读：${env.gateway.privateKeyPath}。` +
-        '请配置 GATEWAY_JWT_PRIVATE_KEY_PATH 并挂载 auth-service 使用的私钥。',
+        '请将 GATEWAY_JWT_PRIVATE_KEY_PATH 指向 BFF 专用委托私钥。',
     );
   }
 }
@@ -73,6 +69,7 @@ export function getGatewayToken(userId: string): string {
   };
   const payload = {
     iss: env.gateway.issuer,
+    aud: 'tj-gateway',
     userId: rawJson(normalized),
     roleId: env.gateway.roleId,
     roleName: env.gateway.roleName,

@@ -7,14 +7,12 @@
  *   · `tj_user.user.id` —— Java 侧的学员 id，`tj_learning.learning_lesson`、
  *                          `tj_trade.order` 等业务表用的都是**这个** id
  *
- * 为什么会有两套：`tj_user.user` 没有 openid 字段，且 `cell_phone` / `username`
- * 都是 NOT NULL + 唯一键，"只拿到 openid 的微信用户"根本插不进去；
- * 而本项目约定"写操作只碰自己负责的表"，所以不去改别人的表结构。
+ * Java 用户表有自己的微信绑定字段。BFF 把小程序账号和微信身份保存在
+ * `mp_account`，通过 Java 用户服务查找可关联的账号。
  *
  * 解决方式（一处集中，不散落）：
  *   · 登录成功后把 `mp_account.id` 写进 token 的 `sub`；
- *   · 若该账号的手机号能在 `tj_user.user` 里**只读**匹配到一个 type=2 的学员，
- *     就把对方 id 记进 `mp_account.link_user_id`；
+ *   · 若 Java 用户服务按手机号查到账号，将其 id 保存到 `mp_account.link_user_id`；
  *   · 业务用的 user id 一律由 {@link resolveUserId} 给出：
  *     `link_user_id ?? mp_account.id`。
  *
@@ -24,10 +22,9 @@
  */
 import type { RowDataPacket } from 'mysql2/promise';
 import { type SqlParam, execute, queryOne } from '../db/mysql.js';
-import { getRedis, isRedisReady, tryRedis } from '../db/redis.js';
 import { env } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
-import { issueToken, newJti } from '../utils/jwt.js';
+import { issueToken } from '../utils/jwt.js';
 import { logger } from '../utils/logger.js';
 import { nextId } from '../utils/snowflake.js';
 import { toId, toIdOrNull, toNumber, toStr } from '../utils/cast.js';
@@ -77,7 +74,7 @@ export interface AccountView {
   province: string | null;
   city: string | null;
   intro: string | null;
-  /** 是否已关联到 Java 侧的学员账号 */
+  /** 是否已关联到 Java 账号 */
   linked: boolean;
   status: number;
   lastLoginTime: string | null;
@@ -89,14 +86,7 @@ export interface LoginResult {
   token: string;
   /** 访问令牌有效期（秒） */
   expiresIn: number;
-  /**
-   * 刷新令牌（新增字段，老客户端会忽略它）。
-   *
-   * `null` = 本次没能签发（Redis 不可用）。选择"照常登录、只是没有 refresh"
-   * 而不是"登录失败"，理由：登录是**唯一的入口**，Redis 抖动不该让所有人进不来；
-   * 代价是这次会话最长只能活 `expiresIn` 秒，之后重新登录即可。
-   * 这是明确的取舍，不是漏了错误处理。
-   */
+  /** 当前登录成功时会签发刷新令牌。会话存储不可用时登录失败。 */
   refreshToken: string | null;
   /** refresh 有效期（秒）；没有 refreshToken 时为 0 */
   refreshExpiresIn: number;
@@ -149,12 +139,7 @@ async function findAccountByPhone(phone: string): Promise<MpAccountRow | null> {
 }
 
 /**
- * 按手机号在 Java 侧学员表里**只读**找对应账号。
- *
- * ⚠️ `tj_user.user` **没有 `deleted` 列**（核对过 schema.sql），
- * 所以这里不能习惯性地加 `deleted = 0` —— 那会直接报 ER_BAD_FIELD_ERROR。
- * ⚠️ 唯一键是 (cell_phone, type)，所以手机号可能对应多个 type（员工/学员/老师），
- * 必须限定 `type = 2`（普通学员），否则会把一个员工账号当成学员关联过来。
+ * 通过 Java 用户服务按手机号查找用户 ID。当前查询条件只有手机号盲索引。
  */
 async function findLegacyStudentId(phone: string): Promise<string | null> {
   try {
@@ -279,37 +264,20 @@ function assertActive(row: MpAccountRow): void {
   }
 }
 
-/**
- * 组装登录结果：短 TTL 的访问令牌 + 一条新的 refresh 链。
- *
- * ⚠️ 两者的**铁律**：refresh 链元数据里记的 `currentJti` 必须是这里签发的
- * 那个 access token 的 jti。重放检测触发时靠它把"当前这条 access token"
- * 一起拉黑 —— 记错了的话，攻击者手里那张 access token 会在链被吊销后
- * 继续有效到自然过期（最长 `JWT_EXPIRE_SECONDS`）。
- */
+/** 创建会话后签发属于它的访问令牌和刷新令牌。 */
 async function buildLoginResult(row: MpAccountRow): Promise<LoginResult> {
   const view = toAccountView(row);
-  const { token, expiresIn, jti } = issueToken({
-    accountId: view.accountId,
-    userId: view.userId,
-    type: 'mp',
-  });
-
-  let refreshToken: string | null = null;
-  let refreshExpiresIn = 0;
   try {
-    const chain = await issueRefreshChain({ accountId: view.accountId, userId: view.userId, accessJti: jti });
-    refreshToken = chain.token;
-    refreshExpiresIn = chain.expiresIn;
-  } catch (e) {
-    // 见 LoginResult.refreshToken 的注释：降级签发而不是让登录失败
-    logger.warn('签发 refresh token 失败，本次登录只签发访问令牌（会话到期后需重新登录）', {
+    const chain = await issueRefreshChain(view.accountId);
+    const { token, expiresIn } = issueToken({
       accountId: view.accountId,
-      err: e,
+      userId: view.userId,
+      sessionId: chain.chainId,
     });
+    return { token, expiresIn, refreshToken: chain.token, refreshExpiresIn: chain.expiresIn, userInfo: view };
+  } catch (error) {
+    throw AppError.dependency('会话存储暂时不可用，无法登录', error);
   }
-
-  return { token, expiresIn, refreshToken, refreshExpiresIn, userInfo: view };
 }
 
 /** 刷新接口的返回：与登录同形（前端登录页/刷新逻辑可以共用一套解析） */
@@ -321,96 +289,40 @@ export interface RefreshResult {
   userInfo: AccountView;
 }
 
-/**
- * 用 refresh token 换一对新 token。
- *
- * ── 顺序上有一个容易写反的地方 ──
- * 必须**先**生成新的 jti 与新的 refresh token，再执行原子轮换脚本；
- * 反过来（先轮换、再签发）会留下一个窗口：链已经指向"新 hash"，
- * 但 access token 还没签出来，此时若进程崩溃，客户端拿到的是一个
- * 无法对应任何 access token 的 refresh token。
- *
- * ── 失败时的语义（三条，前端都要能读懂）──
- *   · token 无效/已过期        → 401 "登录已失效，请重新登录"（正常过期的用户走这条）
- *   · token 被重复使用（重放） → 401 "检测到凭证被重复使用…"（**并且整条链已被吊销**）
- *   · Redis 不可用             → 503（这个操作必须真的发生，不能降级）
- */
+/** 签发同一会话的新凭证。账号检查先于轮换，避免查询失败导致旧票据被消费。 */
 export async function refreshSession(refreshToken: unknown): Promise<RefreshResult> {
   const material = parseRefreshToken(refreshToken);
   if (!material) {
     throw AppError.unauthorized('刷新凭证格式不正确，请重新登录');
   }
 
-  // 预生成 jti：它要在轮换脚本里被原子地写进链元数据（见 buildLoginResult 的说明）
-  const newAccessJti = newJti();
-
-  /**
-   * ⚠️ **账号检查必须在轮换之前做** —— 这个顺序是修出来的，写反了极难排查。
-   *
-   * 原来把检查放在轮换**之后**，后果有两层：
-   *   1. 账号被禁用 / 被删 / 数据库抖一下时，`rotateRefreshToken` **已经跑完了**
-   *      （旧 hash 已消费、`rtu` 用标记已写下），然后才抛 403；
-   *      用户拿同一个 token 重试 → 命中**重放检测** → 整条链被吊销。
-   *      用户看到的是"莫名其妙被强制下线"，而真正的原因（账号被禁用）从没告诉他。
-   *   2. 每次都留下一条**假的**"账号可能已被入侵"告警 —— 而重放告警是这套方案里
-   *      **唯一**的安全信号，被假信号淹没就等于没有。
-   *
-   * 所以先只读地探出 accountId、把账号检查做完，确认没问题再动状态。
-   * `peekChainAccountId` 返回 null（链不存在/已过期）与轮换脚本的 `invalid`
-   * 语义完全一致，不会多泄露"这个 chainId 存不存在"。
-   */
   const chainAccountId = await peekChainAccountId(material.chainId);
   if (!chainAccountId) {
     logger.info('refresh token 无效或已过期（链不存在）', { chainId: material.chainId });
     throw AppError.unauthorized('登录已失效，请重新登录');
   }
-  /** 账号不存在 → 401（unauthorized）；账号被禁用 → 403（forbidden）。
-   *  两者语义不同、前端按 code 分支处理，所以不能合并。
-   *  这一步在轮换之前，失败时**不会**消费掉用户的 refresh token。 */
   const account = await getAccount(chainAccountId);
 
-  const { outcome, next } = await rotateRefreshToken(material, newAccessJti);
+  const { status, next } = await rotateRefreshToken(material, chainAccountId);
 
-  if (outcome.status === 'invalid') {
+  if (status === 'invalid') {
     logger.info('refresh token 无效或已过期', { chainId: material.chainId });
     throw AppError.unauthorized('登录已失效，请重新登录');
   }
 
-  if (outcome.status === 'replay') {
-    /**
-     * 🔴 重放检测：这是整套 refresh 轮换方案里**唯一真正提升安全性**的部分。
-     *
-     * 触发条件：一个"曾经被用掉"的 refresh token 又出现了。合理解释只有两种：
-     *   1. 凭证已泄露，攻击者在用旧 token 换取新会话；
-     *   2. 客户端实现有问题（没做单飞、并发刷新用同一个 token）。
-     * 两种情况的正确处理都是**整条链吊销 + 强制重新登录** ——
-     * 宁可让用户重新登录一次，也不能让一个可能已被窃取的会话继续续命。
-     *
-     * 日志用 warn 级别并带上 chainId/accountId（不带 token 本身）：
-     * 这类事件应当被监控告警捡走，它是"账号可能已被入侵"的唯一信号。
-     */
+  if (status === 'replay') {
     logger.warn('检测到 refresh token 重放，已吊销整条 refresh 链（强制重新登录）', {
-      accountId: outcome.accountId,
+      accountId: chainAccountId,
       chainId: material.chainId,
       hint: '若同一账号反复出现，请排查客户端是否并发刷新（前端必须单飞）或凭证是否泄露',
     });
-    if (outcome.revokedJti) {
-      // 顺手把配对的 access token 拉黑，把残余窗口从"最长一个 TTL"压到 0
-      await revokeToken(outcome.revokedJti, Math.floor(Date.now() / 1000) + env.auth.expireSeconds);
-    }
     throw AppError.unauthorized('检测到登录凭证被重复使用，为保护账号安全已强制下线，请重新登录');
   }
 
-  // ── 轮换成功 ──
-  // 账号在轮换**之前**已经查过一次（见上面的说明），这里直接复用那次结果。
-  // ⚠️ 不要在这里"再查一次"当作安全兜底 —— 那时轮换已经发生，
-  // 一旦这里抛错就会留下"token 被消费了但用户没拿到新 token"的坏状态，
-  // 用户重试还会被判定为重放。要兜底就往前兜（已经在前面兜住了）。
   const { token, expiresIn } = issueToken({
     accountId: account.accountId,
     userId: account.userId,
-    type: 'mp',
-    jti: newAccessJti,
+    sessionId: material.chainId,
   });
 
   logger.debug('refresh 轮换成功', { accountId: account.accountId, chainId: material.chainId });
@@ -423,37 +335,18 @@ export async function refreshSession(refreshToken: unknown): Promise<RefreshResu
   };
 }
 
-/**
- * 登出时的会话清理。
- *
- * 老实现只拉黑 access token（jti 黑名单），**漏掉了 refresh token** ——
- * 那等于"退出登录后，30 天内还能用 refresh 换出新的 access token"，
- * 是个静默的后门。这里补上，并且分两种情况：
- *   · 客户端带了 refreshToken：只吊销**这一条**会话（其它设备不受影响）；
- *   · 没带（老客户端 / 手工调用）：吊销该账号的**全部**会话。
- *     为什么选"杀多"而不是"放过"：登出的语义就是"我退出了"，
- *     留下一条能续命的会话比让用户多登录一次代价大得多。
- *
- * @returns 吊销结果，放进登出响应体里（便于前端/排查看清到底发生了什么）
- */
+/** 撤销经过认证的当前会话，或撤销该账号的全部会话。 */
 export async function revokeSessionOnLogout(
-  refreshToken: unknown,
-  accountId: string
+  sessionId: string,
+  accountId: string,
+  all: boolean
 ): Promise<{ mode: 'chain' | 'all' | 'none'; chains: number }> {
-  const material = parseRefreshToken(refreshToken);
-  if (material) {
-    await revokeRefreshChain(material.chainId);
-    return { mode: 'chain', chains: 1 };
+  if (all) {
+    const chains = await revokeAllRefreshChains(accountId);
+    return { mode: chains > 0 ? 'all' : 'none', chains };
   }
-
-  const revoked = await revokeAllRefreshChains(accountId);
-  // 其它设备手里那张 access token 也顺手拉黑：否则"全部登出"之后
-  // 它们还能用旧 access token 继续操作到自然过期
-  const expSeconds = Math.floor(Date.now() / 1000) + env.auth.expireSeconds;
-  for (const jti of revoked.jtis) {
-    await revokeToken(jti, expSeconds);
-  }
-  return { mode: revoked.chains > 0 ? 'all' : 'none', chains: revoked.chains };
+  const removed = await revokeRefreshChain(sessionId, accountId);
+  return removed ? { mode: 'chain', chains: 1 } : { mode: 'none', chains: 0 };
 }
 
 /** 微信 code 登录 */
@@ -472,7 +365,7 @@ export async function wxLogin(code: string, clientInfo?: { name?: string; icon?:
   }
   assertActive(account);
 
-  // unionid / 昵称头像可能在后续登录才拿到，补全一次
+  // 登录时更新提供的昵称和头像。unionid 只在尚未绑定时补写。
   const patch: { name?: string; icon?: string } = {};
   if (clientInfo?.name) patch.name = clientInfo.name;
   if (clientInfo?.icon) patch.icon = clientInfo.icon;
@@ -510,44 +403,6 @@ export async function getAccount(accountId: string): Promise<AccountView> {
   if (!row) throw AppError.unauthorized('账号不存在，请重新登录');
   assertActive(row);
   return toAccountView(row);
-}
-
-// ==================== 登出 / token 吊销 ====================
-// JWT 是无状态的，"登出"必须靠外部状态。用 Redis 存被吊销的 jti，
-// TTL 设为 token 剩余有效期 —— token 自然过期后这条记录就没用了，
-// 不设 TTL 的话黑名单会无限增长。
-
-const REVOKE_KEY_PREFIX = 'mp:auth:revoked:';
-
-export async function revokeToken(jti: string, expSeconds: number): Promise<void> {
-  const ttl = Math.max(1, expSeconds - Math.floor(Date.now() / 1000));
-  try {
-    await getRedis().set(`${REVOKE_KEY_PREFIX}${jti}`, '1', 'EX', ttl);
-  } catch (e) {
-    // ⚠️ 这里**刻意选择失败即报错**（而不是静默成功）：
-    // 登出是用户主动发起的、有明确预期结果的动作。Redis 挂了却回 "登出成功"，
-    // 用户以为已经退出、实际 token 仍然有效 —— 这是安全问题，不能糊过去。
-    logger.warn('登出时写入吊销名单失败', { err: e });
-    throw AppError.dependency('登出失败：会话存储暂时不可用，请稍后重试');
-  }
-}
-
-/**
- * token 是否已被吊销。
- *
- * 降级策略：Redis 不可用时**放行**（故障时放行），并记 warn。
- * 权衡说明：另一种选择是 故障时拒绝（Redis 挂了所有请求 401），
- * 那意味着一次 Redis 抖动会把全部在线用户踢下线 —— 对这个小程序来说
- * 可用性损失远大于"个别已登出的 token 在 Redis 故障期间仍可用"的风险
- * （token 本身仍有有效期上限）。这是**明确的取舍**，不是遗漏。
- */
-export async function isTokenRevoked(jti: string): Promise<boolean> {
-  if (!isRedisReady()) {
-    logger.warn('Redis 不可用，跳过 token 吊销检查（故障时放行）', { jti });
-    return false;
-  }
-  const value = await tryRedis(async (redis) => redis.get(`${REVOKE_KEY_PREFIX}${jti}`), null);
-  return value !== null;
 }
 
 // ==================== 关于"签名公钥登记" ====================

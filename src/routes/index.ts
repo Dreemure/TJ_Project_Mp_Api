@@ -10,8 +10,10 @@
  */
 import { Elysia } from 'elysia';
 import { aigcRoutes } from './aigc.js';
+import { cartRoutes } from './cart.js';
 import { healthRoutes } from './health.js';
 import { courseRoutes } from './course.js';
+import { favoriteRoutes } from './favorites.js';
 import { searchRoutes } from './search.js';
 import { learningRoutes } from './learning.js';
 import { orderRoutes } from './order.js';
@@ -30,9 +32,11 @@ export const routes = new Elysia({ name: 'mp/routes' })
 
   // 业务
   .use(courseRoutes)
+  .use(favoriteRoutes)
   .use(searchRoutes)
   .use(learningRoutes)
   .use(aigcRoutes)
+  .use(cartRoutes)
   .use(orderRoutes)
   .use(profileRoutes)
 

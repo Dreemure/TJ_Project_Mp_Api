@@ -332,6 +332,22 @@ const paths = {
       responses: { ...ok(ref('MyCoursePage')), ...errorResponses },
     },
   },
+  '/api/learning/playback/{courseId}/{sectionId}': {
+    get: {
+      tags: tag('学习'),
+      operationId: 'getCoursePlayback',
+      summary: '获取小节的临时播放地址',
+      security: bearer,
+      parameters: [
+        { name: 'courseId', in: 'path', required: true, schema: int64 },
+        { name: 'sectionId', in: 'path', required: true, schema: int64 },
+      ],
+      responses: {
+        ...ok({ type: 'object', required: ['mediaUrl'], properties: { mediaUrl: { type: 'string', format: 'uri' } } }),
+        ...errorResponses,
+      },
+    },
+  },
   '/api/learning/progress/{courseId}': {
     get: {
       tags: tag('学习'),
@@ -352,12 +368,76 @@ const paths = {
       responses: { ...ok(ref('ReportProgressResult')), ...errorResponses },
     },
   },
+  '/api/cart': {
+    get: {
+      tags: tag('购物车'),
+      operationId: 'listCart',
+      summary: '查询我的购课清单',
+      security: bearer,
+      responses: { ...ok({ type: 'array', items: ref('CartItem') }), ...errorResponses },
+    },
+    post: {
+      tags: tag('购物车'),
+      operationId: 'addCartCourse',
+      summary: '添加一门课程',
+      security: bearer,
+      requestBody: jsonBody({
+        type: 'object',
+        required: ['courseId'],
+        properties: { courseId: int64 },
+      }),
+      responses: { ...ok({ nullable: true }), ...errorResponses },
+    },
+    delete: {
+      tags: tag('购物车'),
+      operationId: 'removeCartItems',
+      summary: '删除指定购物车条目',
+      security: bearer,
+      parameters: [{
+        name: 'ids',
+        in: 'query',
+        required: true,
+        description: '购物车条目 ID，最多 20 个，以逗号分隔',
+        schema: text,
+      }],
+      responses: { ...ok({ nullable: true }), ...errorResponses },
+    },
+  },
+  '/api/favorites': {
+    get: {
+      tags: tag('课程收藏'),
+      operationId: 'listFavoriteCourses',
+      summary: '我的收藏',
+      security: bearer,
+      parameters: pageParams,
+      responses: { ...ok(ref('FavoriteCoursePage')), ...errorResponses },
+    },
+  },
+  '/api/favorites/{courseId}': {
+    get: {
+      tags: tag('课程收藏'),
+      operationId: 'getFavoriteCourseState',
+      summary: '课程收藏状态',
+      security: bearer,
+      parameters: [{ ...idParam, name: 'courseId' }],
+      responses: { ...ok(ref('FavoriteCourseState')), ...errorResponses },
+    },
+    put: {
+      tags: tag('课程收藏'),
+      operationId: 'updateFavoriteCourseState',
+      summary: '收藏或取消收藏课程',
+      security: bearer,
+      parameters: [{ ...idParam, name: 'courseId' }],
+      requestBody: jsonBody(ref('FavoriteCourseState')),
+      responses: { ...ok(ref('FavoriteCourseState')), ...errorResponses },
+    },
+  },
   '/api/order/create': {
     post: {
       tags: tag('订单'),
       operationId: 'createOrder',
       summary: '创建订单',
-      description: '价格由 Java 订单服务计算，BFF 不接受前端金额。',
+      description: '价格由 Java 订单服务计算。免费课程由报名接口开通。',
       security: bearer,
       requestBody: jsonBody(ref('CreateOrderRequest')),
       responses: { ...ok(ref('CreateOrderResult')), ...errorResponses },
@@ -623,9 +703,32 @@ const schemas = {
           teachers: { type: 'array', items: ref('Teacher') },
           catalogues: { type: 'array', items: ref('CatalogueNode') },
           purchased: { type: 'boolean' },
+          introduction: text,
+          audience: text,
+          validMonths: { ...int, nullable: true },
         },
       },
     ],
+  },
+  FavoriteCourseState: {
+    type: 'object',
+    required: ['saved'],
+    properties: { saved: { type: 'boolean' } },
+  },
+  FavoriteCoursePage: {
+    type: 'object',
+    properties: {
+      total: int,
+      pageNo: int,
+      pageSize: int,
+      list: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: { courseId: int64, name: text, coverUrl: text, savedAt: text },
+        },
+      },
+    },
   },
   Category: {
     type: 'object',
@@ -718,6 +821,18 @@ const schemas = {
       finished: { type: 'boolean' },
       learnedSections: int,
       progressPercent: int,
+    },
+  },
+  CartItem: {
+    type: 'object',
+    required: ['id', 'courseId', 'name', 'coverUrl', 'price', 'expired'],
+    properties: {
+      id: int64,
+      courseId: int64,
+      name: text,
+      coverUrl: text,
+      price: { ...int, description: '当前价格，单位分' },
+      expired: { type: 'boolean', description: '已失效的课程无法结算' },
     },
   },
   OrderDetail: {
@@ -884,6 +999,7 @@ const document = {
     { name: '课程', description: '课程、目录、分类与推荐' },
     { name: '搜索', description: '搜索与热词' },
     { name: '学习', description: '我的课程与学习进度' },
+    { name: '购物车', description: '列出、添加和移出课程' },
     { name: '订单', description: '下单、查询与关闭' },
     { name: '个人资料', description: '小程序资料与关联档案' },
     { name: '支付', description: '微信小程序支付' },

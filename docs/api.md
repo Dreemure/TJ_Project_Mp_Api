@@ -323,8 +323,7 @@ query 支持 `limit`（默认 6，上限 20）。不是这三种会返回 **400*
 | `key` | **必填**，1~32 字符。空关键词返回 **400**（不返回全表） |
 | `categoryId` / `sort` / `pageNo` / `pageSize` | 同上 |
 
-⚠️ 当前实现是 `course.name LIKE %key%`（**不是**全文检索，见 `docs/architecture.md`）。
-`%` 与 `_` 已被转义成字面量，搜 `%` 不会命中全表。
+BFF 将关键词和分页条件转发给 `tj-search`，由 Elasticsearch 查询已上架课程。
 
 ### GET `/hot`
 
@@ -334,10 +333,10 @@ query 支持 `limit`（默认 6，上限 20）。不是这三种会返回 **400*
 | `withScore` | `true` 时额外返回带权重的列表（词云按热度改字号用） |
 
 ```json
-{ "list": ["Java", "前端"], "scored": [{ "word": "Java", "score": 12 }] }
+{ "list": ["Java", "前端"], "scored": [{ "keyword": "Java", "score": 2 }, { "keyword": "前端", "score": 1 }] }
 ```
 
-Redis 不可用时返回**内置兜底词**（不会 500）。
+词表来自 `tj-search`，按课程销量排序。`scored` 中的权重按榜单名次计算。
 
 ---
 
@@ -376,6 +375,14 @@ progressPercent, latestSectionId, latestLearnTime, expireTime, expired }`。
 ---
 
 ## 六、订单 `/api/order` 🔒
+
+### 购课清单 `/api/cart`
+
+三个操作都按当前登录账号同步 Java 购物车，订单最终金额由下单服务计算。
+
+- `GET /api/cart` 返回购课清单。每项含 `id`、`courseId`、`name`、`coverUrl`、当前价格 `price`（分）和失效标记 `expired`。
+- `POST /api/cart` 接受 `{ "courseId": "…" }`，用于加入课程。重复添加同一门课程保留一个条目。
+- `DELETE /api/cart?ids=…` 接受逗号分隔的购物车条目 ID，每次最多 20 个。
 
 ### POST `/create`
 
