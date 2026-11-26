@@ -15,7 +15,7 @@ if (!header || !payload || !signature) throw new Error('token is not a three-par
 
 const publicKey = await readFile(
   process.env.GATEWAY_JWT_PUBLIC_KEY_PATH ??
-    resolve(root, '../TJ_Project_Api/docker/tls/mp-gateway-jwt-public.pem'),
+    resolve(root, '../TJ_Project_Api/docker/keys/mp-gateway-jwt-public.pem'),
   'utf8',
 )
 const verifier = createVerify('RSA-SHA256').update(`${header}.${payload}`)

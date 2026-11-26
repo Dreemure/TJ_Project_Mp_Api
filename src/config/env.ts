@@ -116,7 +116,7 @@ export const env = {
     baseUrl: str('GATEWAY_BASE_URL', 'http://127.0.0.1:10010'),
     privateKeyPath: str(
       'GATEWAY_JWT_PRIVATE_KEY_PATH',
-      '../TJ_Project_Api/docker/tls/mp-gateway-jwt-private.pem',
+      '../TJ_Project_Api/docker/keys/mp-gateway-jwt-private.pem',
     ),
     issuer: str('GATEWAY_JWT_ISSUER', 'tj-mp-gateway'),
     tokenTtlSeconds: int('GATEWAY_TOKEN_TTL_SECONDS', 300),
