@@ -52,7 +52,7 @@ PATH、按字典序排序的 QUERY、时间戳、nonce、body 摘要、`\n` 连�
 **花这些代价换零收益，是净亏损。**
 
 > 完整论证（含 mTLS 在小程序端同样做不到这一条）见
-> `TJ_Project_Api/docs/security-audit.md` §3.1 与
+> `TJ_Project_Api/docs/security-audit.md` 第 2 节 与
 > `TJ_Project_Api/docs/request-signing.md` §7。
 
 ---
@@ -137,7 +137,7 @@ addPaymentPassGetCertificateData(...)   # Apple Pay 卡券的证书，与 TLS �
    （它属于"刻意不暴露"的产品决策：一旦小程序能固定证书，就等于允许小程序绕过微信既有的
    网络安全策略）。
 
-> Java 侧 `TJ_Project_Api/docs/security-audit.md` 里关于 mTLS 的同类结论可以对照看：
+> Java 侧 `TJ_Project_Api/docs/security-audit.md` 第 2 节把这条归为平台硬限制，可以对照看：
 > **浏览器与小程序都拿不到客户端证书，也都不允许应用层干预 TLS 信任链** ——
 > 这两件事是同一个原因。
 
