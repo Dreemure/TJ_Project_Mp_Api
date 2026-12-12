@@ -14,13 +14,21 @@ import {
   revokeSessionOnLogout,
   wxLogin,
 } from '../services/auth.service.js';
+import { createCaptcha, verifyCaptcha } from '../services/captcha.service.js';
 
 /** 公开路由：登录类接口不能要求已登录 */
 export const publicAuthRoutes = new Elysia({ prefix: '/api/auth', tags: ['认证'] })
   .use(contextPlugin)
+  .get('/captcha', async ({ reply }) => reply(await createCaptcha()), {
+    detail: {
+      summary: '图形验证码',
+      description: '返回 base64 PNG 与 captchaId；5 分钟内有效，校验一次即失效',
+    },
+  })
   .post(
     '/wx-login',
     async ({ body, reply }) => {
+      await verifyCaptcha(body.captchaId, body.captchaCode);
       const result = await wxLogin(body.code, { name: body.nickName, icon: body.avatarUrl });
       // 日志里只留账号 id 与是否关联到主账号，**不打 code / openid**：
       // code 虽是一次性的，但它们都属于身份凭据，日志常被收集到第三方平台。
@@ -30,6 +38,10 @@ export const publicAuthRoutes = new Elysia({ prefix: '/api/auth', tags: ['认证
       body: t.Object({
         /** wx.login() 返回的 code（一次性，不能用第二次） */
         code: t.String({ minLength: 1, maxLength: 256, description: 'wx.login() 返回的 code' }),
+        /** 图形验证码 id（GET /api/auth/captcha 返回） */
+        captchaId: t.String({ minLength: 8, maxLength: 64, description: '图形验证码 id' }),
+        /** 用户输入的 4 位验证码 */
+        captchaCode: t.String({ minLength: 4, maxLength: 4, description: '4 位数字验证码' }),
         /** 可选昵称，登录时更新账号资料。 */
         nickName: t.Optional(t.String({ maxLength: 64 })),
         /** 可选：头像地址 */
@@ -41,6 +53,7 @@ export const publicAuthRoutes = new Elysia({ prefix: '/api/auth', tags: ['认证
   .post(
     '/phone-login',
     async ({ body, reply }) => {
+      await verifyCaptcha(body.captchaId, body.captchaCode);
       const result = await phoneLogin(body.code);
       return reply(result);
     },
@@ -48,6 +61,10 @@ export const publicAuthRoutes = new Elysia({ prefix: '/api/auth', tags: ['认证
       body: t.Object({
         /** getPhoneNumber 回调返回的 code（新版接口用 code，不是 encryptedData） */
         code: t.String({ minLength: 1, maxLength: 256, description: 'getPhoneNumber 返回的 code' }),
+        /** 图形验证码 id（GET /api/auth/captcha 返回） */
+        captchaId: t.String({ minLength: 8, maxLength: 64, description: '图形验证码 id' }),
+        /** 用户输入的 4 位验证码 */
+        captchaCode: t.String({ minLength: 4, maxLength: 4, description: '4 位数字验证码' }),
       }),
       detail: { summary: '手机号一键登录' },
     }
