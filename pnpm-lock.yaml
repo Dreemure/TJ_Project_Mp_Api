@@ -26,9 +26,6 @@ importers:
       exact-mirror:
         specifier: ^0.2.7
         version: 0.2.7(@sinclair/typebox@0.34.52)
-      file-type:
-        specifier: ^20.4.1
-        version: 20.5.0
       ioredis:
         specifier: ^5.4.2
         version: 5.11.1
