@@ -15,6 +15,7 @@ import { env } from './config/env.js';
 import { routes } from './routes/index.js';
 import { contextPlugin } from './middleware/context.js';
 import { errorPlugin } from './middleware/errors.js';
+import { observabilityPlugin, metricsText } from './middleware/observability.js';
 import { rateLimitPlugin } from './middleware/ratelimit.js';
 
 /**
@@ -47,9 +48,13 @@ export function createApp() {
     /**
      * 请求体大小上限：默认 128MB。这个服务的最大请求体是"下单的课程 id 数组"
      * （几十字节），128MB 只会成为被滥用的入口。1MB 对 JSON 接口绰绰有余。
+     *
+     * ⚠️ 这是 **Bun.serve** 的选项，`@elysia/node` 适配器下不生效。
+     * 真正生效的是 observabilityPlugin 的 onRequest 前置检查（按 content-length，
+     * 超限回 413）；这里保留是为了在 Bun 下运行或换适配器时仍有同样的边界。
      */
     serve: {
-      maxRequestBodySize: 1024 * 1024,
+      maxRequestBodySize: env.http.maxBodyBytes,
     },
   });
 
@@ -57,11 +62,34 @@ export function createApp() {
     .use(errorPlugin)
     .use(contextPlugin)
     /**
+     * 可观测性**紧跟 context 之后**：context 的 onRequest 先生成 requestId，
+     * 这里沿用同一个 id，并在请求结束时记录访问日志与指标。
+     * 必须早于路由装配；其中 onAfterResponse 声明为 `{ as: 'global' }`
+     * （见 observability.ts 的注释），否则对 routes 里"已构建好的插件路由"不会生效。
+     */
+    .use(observabilityPlugin)
+    /**
      * 限流**必须在业务路由之前**装配：它的 derive 钩子是"越早注册越早执行"，
      * 早于 authGuard 与所有 handler，被限流的请求才不会碰库、不碰业务逻辑。
      */
     .use(rateLimitPlugin)
     .use(routes)
+    /**
+     * 指标端点。
+     *
+     * 为什么不放进 routes/**：那是业务路由的聚合点，/metrics 属于运维面，
+     * 由 app.ts 直接挂可以避免业务路由反向依赖 middleware/observability。
+     * 指标是**进程内**的（cluster 下每个 worker 各一份），用 worker 标签区分；
+     * 生产环境应在网关/网络层限制访问，不要直接暴露到公网。
+     */
+    .get(
+      '/metrics',
+      ({ set }) => {
+        set.headers['content-type'] = 'text/plain; version=0.0.4; charset=utf-8';
+        return metricsText();
+      },
+      { detail: { summary: 'Prometheus 指标（进程内，cluster 下为当前 worker）' } }
+    )
     // 兜底：任何路由都没匹配上的请求，由 errorPlugin 的 onError(NOT_FOUND) 统一处理。
     // 这里额外提供一次 GET / 的说明性响应，方便部署后直接浏览器验证"服务起来了"。
     .get('/', () => ({

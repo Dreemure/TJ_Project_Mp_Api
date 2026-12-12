@@ -18,7 +18,11 @@ const requestIds = new WeakMap<Request, string>();
 export function requestIdOf(request: Request): string {
   const existing = requestIds.get(request);
   if (existing) return existing;
-  const id = randomBytes(8).toString('hex');
+  // 合法入站 id 优先透传，便于和反代/小程序日志对齐；格式不对就重新生成。
+  const inbound = request.headers.get('x-request-id');
+  const id = inbound && /^[A-Za-z0-9_-]{8,64}$/.test(inbound)
+    ? inbound
+    : randomBytes(8).toString('hex');
   requestIds.set(request, id);
   return id;
 }

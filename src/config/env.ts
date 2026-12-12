@@ -83,6 +83,29 @@ export const env = {
   portSharing: portSharingMode(),
   logLevel: str('LOG_LEVEL', 'info') as 'debug' | 'info' | 'warn' | 'error',
 
+  /**
+   * HTTP 层的边界参数。
+   *
+   * 1MB 的依据：本服务最大的请求体是"下单的课程 id 数组"（几十字节），
+   * 默认 128MB 只是给滥用留入口。上限在 middleware/observability.ts 的 onRequest
+   * 里按 `content-length` 前置检查（`serve.maxRequestBodySize` 只对 Bun 生效，
+   * @elysia/node 适配器下不生效）。
+   */
+  http: {
+    maxBodyBytes: int('HTTP_MAX_BODY_BYTES', 1024 * 1024),
+  },
+
+  /**
+   * 可观测性。
+   * 指标统计始终开启（成本是几次自增），访问日志可以单独关掉：
+   * 本地调试或压测时，日志本身的 I/O 会成为噪声。
+   */
+  observability: {
+    accessLog: bool('OBSERVABILITY_ACCESS_LOG', true),
+    /** 超过该耗时的请求用 warn 级别打日志，便于直接 grep 性能问题 */
+    slowRequestMs: int('OBSERVABILITY_SLOW_REQUEST_MS', 1000),
+  },
+
   mysql: {
     host: str('MYSQL_HOST', '127.0.0.1'),
     port: int('MYSQL_PORT', 3306),
@@ -172,6 +195,15 @@ export const env = {
     refresh: { perMinute: int('RATE_LIMIT_REFRESH_PER_MINUTE', 20), perHour: int('RATE_LIMIT_REFRESH_PER_HOUR', 120) },
     read: { perMinute: int('RATE_LIMIT_READ_PER_MINUTE', 240) },
     write: { perMinute: int('RATE_LIMIT_WRITE_PER_MINUTE', 60) },
+    /**
+     * 按**业务用户**（JWT 载荷里的 `uid`，不是账号 id `sub`）的固定窗口。
+     *
+     * 为什么在"按账号"之外还要"按用户"：账号是登录身份，业务用户是数据归属。
+     * 同一个自然人可以关联多个账号（换绑、多端），按账号限流时它们各算各的，
+     * 只有按用户才能看见"同一个人"的总请求量。
+     * 登录/刷新类接口没有可信的用户身份，不参与这一维度。
+     */
+    user: { perMinute: int('RATE_LIMIT_USER_PER_MINUTE', 120) },
   },
 
   wx: {
@@ -233,6 +265,16 @@ export function assertRequiredConfig(): void {
 
   if (env.concurrency < 1 || env.concurrency > 128) {
     problems.push(`WEB_CONCURRENCY 必须在 1~128 之间，当前值为 ${env.concurrency}`);
+  }
+
+  // ── HTTP 边界与可观测性：配错了不会崩，但会让"防护"或"监控"静默失效 ──
+  if (env.http.maxBodyBytes < 1024 || env.http.maxBodyBytes > 128 * 1024 * 1024) {
+    problems.push(`HTTP_MAX_BODY_BYTES 必须在 1KB~128MB 之间，当前值为 ${env.http.maxBodyBytes}`);
+  }
+  if (env.observability.slowRequestMs < 1 || env.observability.slowRequestMs > 600_000) {
+    problems.push(
+      `OBSERVABILITY_SLOW_REQUEST_MS 必须在 1~600000 毫秒之间，当前值为 ${env.observability.slowRequestMs}`
+    );
   }
 
   if (env.aigcQueue.maxConcurrent < 1 || env.aigcQueue.maxConcurrent > 128) {
@@ -297,6 +339,7 @@ export function assertRequiredConfig(): void {
     ['RATE_LIMIT_REFRESH_PER_HOUR', env.ratelimit.refresh.perHour],
     ['RATE_LIMIT_READ_PER_MINUTE', env.ratelimit.read.perMinute],
     ['RATE_LIMIT_WRITE_PER_MINUTE', env.ratelimit.write.perMinute],
+    ['RATE_LIMIT_USER_PER_MINUTE', env.ratelimit.user.perMinute],
   ];
   for (const [key, value] of limits) {
     if (!Number.isInteger(value) || value < 1) {
@@ -345,8 +388,11 @@ export function describeConfig(): Record<string, unknown> {
     token: `access=${env.auth.expireSeconds}s refresh=${env.auth.refreshExpireSeconds}s`,
     rateLimit: env.ratelimit.enabled
       ? `on failMode=${env.ratelimit.failMode} login=${env.ratelimit.login.perMinute}/min+` +
-        `${env.ratelimit.login.perHour}/h read=${env.ratelimit.read.perMinute}/min write=${env.ratelimit.write.perMinute}/min`
+        `${env.ratelimit.login.perHour}/h read=${env.ratelimit.read.perMinute}/min write=${env.ratelimit.write.perMinute}/min ` +
+        `user=${env.ratelimit.user.perMinute}/min`
       : 'off',
+    http: `maxBodyBytes=${env.http.maxBodyBytes} accessLog=${env.observability.accessLog} ` +
+      `slowRequestMs=${env.observability.slowRequestMs}`,
     wx: `appid=${env.wx.appid === '' ? '(未配置)' : mask(env.wx.appid)} secret=${mask(env.wx.secret)}`,
     wxpay: 'delegated-to-java-pay',
     userAutoCreate: env.business.userAutoCreate,

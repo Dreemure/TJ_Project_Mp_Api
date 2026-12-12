@@ -9,11 +9,12 @@
  *    `阈值 × worker 数` —— 这类 bug 在单进程调试时**完全看不出来**，
  *    上线后等于没有限流。所以这里一个内存计数器都没有。
  *
- * 2. **两个维度：按 IP 与按账号。**
+ * 2. **三个维度：按 IP、按账号、按业务用户。**
  *    只按 IP：一个 NAT 出口（学校/公司）后面的正常用户会互相挤掉配额；
  *    只按账号：攻击者用一个 IP 打一万个账号完全不受限。
- *    两个一起用才既有"防单点刷"也有"防撞库"。
- *    ⚠️ 登录类接口**没有账号维度** —— 登录前根本不知道是谁，
+ *    账号之外再加业务用户（JWT 的 uid）：同一个自然人的多个账号会被分别计数，
+ *    只有用户维度能看见"同一个人"的总量。
+ *    ⚠️ 登录类接口**没有账号/用户维度** —— 登录前根本不知道是谁，
  *    这是身份问题不是遗漏（详见下面 CLASS_RULES 的注释）。
  *
  * 3. **Redis 故障按接口分级处理。**
@@ -59,6 +60,8 @@ interface WindowRule {
 interface ClassRule {
   ip: WindowRule[];
   account: WindowRule[];
+  /** 按业务用户（JWT 的 uid）的固定窗口；登录/刷新类为空（认证前没有可信身份） */
+  user: WindowRule[];
 }
 
 /**
@@ -80,6 +83,7 @@ function classRules(): Record<RateLimitClass, ClassRule> {
         { seconds: 3600, limit: login.perHour, label: 'login/1h' },
       ],
       account: [],
+      user: [],
     },
     refresh: {
       // 同理：refresh 请求带的是一次性 refresh token，解析它要额外的 Redis 往返，
@@ -89,20 +93,27 @@ function classRules(): Record<RateLimitClass, ClassRule> {
         { seconds: 3600, limit: refresh.perHour, label: 'refresh/1h' },
       ],
       account: [],
+      user: [],
     },
     read: {
       ip: [{ seconds: 60, limit: read.perMinute, label: 'read/1m' }],
       account: [{ seconds: 60, limit: read.perMinute, label: 'read-acct/1m' }],
+      user: [{ seconds: 60, limit: env.ratelimit.user.perMinute, label: 'read-user/1m' }],
     },
     write: {
       ip: [{ seconds: 60, limit: write.perMinute, label: 'write/1m' }],
       account: [{ seconds: 60, limit: write.perMinute, label: 'write-acct/1m' }],
+      user: [{ seconds: 60, limit: env.ratelimit.user.perMinute, label: 'write-user/1m' }],
     },
   };
 }
 
-/** 探针/元信息接口：豁免限流（见文件头"豁免"一节） */
-const EXEMPT_PREFIXES = ['/health', '/version'];
+/**
+ * 探针/元信息接口：豁免限流（见文件头"豁免"一节）。
+ * `/metrics` 同样是运维面端点：Prometheus 抓取不该消耗用户配额，
+ * 它被限流还会让监控在流量高峰时瞎掉。
+ */
+const EXEMPT_PREFIXES = ['/health', '/version', '/metrics'];
 
 /** 登录类接口：严档。**必须精确匹配**，不能用前缀 —— 否则 `/api/auth/me` 也会被算成登录 */
 const LOGIN_PATHS = new Set(['/api/auth/wx-login', '/api/auth/phone-login']);
@@ -189,7 +200,7 @@ async function consume(key: string, seconds: number): Promise<ConsumeResult> {
  */
 async function enforceDimension(
   cls: RateLimitClass,
-  dimension: 'ip' | 'account',
+  dimension: 'ip' | 'account' | 'user',
   subject: string,
   rules: WindowRule[]
 ): Promise<{ retryAfter: number; limit: number; rule: string } | null> {
@@ -212,9 +223,11 @@ async function enforceDimension(
 /**
  * 限流主逻辑。抛出 429（附带 `Retry-After`）或放行。
  *
- * 维度顺序：**先 IP 再账号**。IP 先拦的话，一个被限流的来源
+ * 维度顺序：**先 IP，再账号，最后业务用户**。IP 先拦的话，一个被限流的来源
  * 不会顺带把目标账号的配额也烧掉（否则攻击者可以用"打到限流"
  * 的方式帮受害者锁死账号 —— 那是一种廉价的拒绝服务）。
+ * 用户维度放最后：它覆盖的请求范围最大（一个用户可能有多台设备），
+ * 让前两个更精确的维度先决定要不要拦。
  */
 export async function enforceRateLimit(request: Request): Promise<void> {
   if (!env.ratelimit.enabled) return;
@@ -251,29 +264,58 @@ export async function enforceRateLimit(request: Request): Promise<void> {
       );
     }
 
-    // 账号维度：能拿到**验签通过**的 sub 才算数。
-    // 用伪造/过期 token 里的 sub 来计数是错的 —— 那等于让任何人
+    // 身份维度：只有**验签通过**的 token 才参与计数。
+    // 用伪造/过期 token 里的 sub/uid 来计数是错的 —— 那等于让任何人
     // 用别人的账号 id 去消耗别人的配额（借刀杀人式的拒绝服务）。
-    if (rules.account.length > 0) {
-      const accountId = accountIdOf(request);
-      if (accountId !== null) {
-        const accountBlocked = await enforceDimension(cls, 'account', `acct:${accountId}`, rules.account);
-        if (accountBlocked) {
-          logger.warn('触发限流', {
-            scope: 'account',
-            accountId,
-            subject: ip,
-            class: cls,
-            rule: accountBlocked.rule,
-            retryAfter: accountBlocked.retryAfter,
-            path: url.pathname,
-            method: request.method,
-          });
-          throw AppError.tooManyRequests(
-            `操作过于频繁，请 ${accountBlocked.retryAfter} 秒后再试`,
-            accountBlocked.retryAfter,
-            { limit: accountBlocked.limit, scope: 'account', rule: accountBlocked.rule }
+    // 一次请求只验一次签，账号与业务用户两个维度共用同一份载荷。
+    if (rules.account.length > 0 || rules.user.length > 0) {
+      const claims = verifiedClaimsOf(request);
+      if (claims !== null) {
+        if (rules.account.length > 0) {
+          const accountBlocked = await enforceDimension(
+            cls,
+            'account',
+            `acct:${claims.accountId}`,
+            rules.account
           );
+          if (accountBlocked) {
+            logger.warn('触发限流', {
+              scope: 'account',
+              accountId: claims.accountId,
+              subject: ip,
+              class: cls,
+              rule: accountBlocked.rule,
+              retryAfter: accountBlocked.retryAfter,
+              path: url.pathname,
+              method: request.method,
+            });
+            throw AppError.tooManyRequests(
+              `操作过于频繁，请 ${accountBlocked.retryAfter} 秒后再试`,
+              accountBlocked.retryAfter,
+              { limit: accountBlocked.limit, scope: 'account', rule: accountBlocked.rule }
+            );
+          }
+        }
+
+        if (rules.user.length > 0 && claims.userId !== null) {
+          const userBlocked = await enforceDimension(cls, 'user', `user:${claims.userId}`, rules.user);
+          if (userBlocked) {
+            logger.warn('触发限流', {
+              scope: 'user',
+              userId: claims.userId,
+              subject: ip,
+              class: cls,
+              rule: userBlocked.rule,
+              retryAfter: userBlocked.retryAfter,
+              path: url.pathname,
+              method: request.method,
+            });
+            throw AppError.tooManyRequests(
+              `操作过于频繁，请 ${userBlocked.retryAfter} 秒后再试`,
+              userBlocked.retryAfter,
+              { limit: userBlocked.limit, scope: 'user', rule: userBlocked.rule }
+            );
+          }
         }
       }
     }
@@ -283,15 +325,30 @@ export async function enforceRateLimit(request: Request): Promise<void> {
   }
 }
 
-/** 从 Authorization 头里取出**已验签**的账号 id；任何一步不通过都返回 null */
-function accountIdOf(request: Request): string | null {
+interface VerifiedClaims {
+  /** 账号 id（JWT 的 sub） */
+  accountId: string;
+  /** 业务用户 id（JWT 的 uid）；早期 token 可能没有，缺失时跳过用户维度 */
+  userId: string | null;
+}
+
+/**
+ * 从 Authorization 头里取出**已验签**的身份；任何一步不通过都返回 null。
+ *
+ * 账号（sub）与业务用户（uid）共用一次验签：HMAC 校验比两次 Redis 往返便宜，
+ * 但也没有必要为每个维度重复算一遍。
+ */
+function verifiedClaimsOf(request: Request): VerifiedClaims | null {
   const token = extractBearer(request.headers.get('authorization'));
   if (!token) return null;
   try {
     const payload = verifyToken(token);
-    return typeof payload.sub === 'string' && payload.sub !== '' ? payload.sub : null;
+    const accountId = typeof payload.sub === 'string' && payload.sub !== '' ? payload.sub : null;
+    if (accountId === null) return null;
+    const userId = typeof payload.uid === 'string' && payload.uid !== '' ? payload.uid : null;
+    return { accountId, userId };
   } catch {
-    // 过期/伪造的 token 不参与账号计数：它本来就会被 authGuard 拒掉
+    // 过期/伪造的 token 不参与计数：它本来就会被 authGuard 拒掉
     return null;
   }
 }
@@ -327,8 +384,9 @@ export function describeRateLimit(): Record<string, unknown> {
     trustProxy: env.ratelimit.trustProxy,
     login: `${env.ratelimit.login.perMinute}/min, ${env.ratelimit.login.perHour}/h（按 IP）`,
     refresh: `${env.ratelimit.refresh.perMinute}/min, ${env.ratelimit.refresh.perHour}/h（按 IP）`,
-    read: `${env.ratelimit.read.perMinute}/min（按 IP 与账号各一份）`,
-    write: `${env.ratelimit.write.perMinute}/min（按 IP 与账号各一份）`,
+    read: `${env.ratelimit.read.perMinute}/min（按 IP 与账号各一份）+ ${env.ratelimit.user.perMinute}/min（按用户）`,
+    write: `${env.ratelimit.write.perMinute}/min（按 IP 与账号各一份）+ ${env.ratelimit.user.perMinute}/min（按用户）`,
+    user: `${env.ratelimit.user.perMinute}/min（按业务用户 uid，读写共用；登录/刷新不参与）`,
   };
 }
 
