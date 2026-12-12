@@ -8,6 +8,7 @@ import { env } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
 import { fetchWithTimeout } from '../utils/http.js';
 import { logger } from '../utils/logger.js';
+import { buildDpopProof } from './dpop.service.js';
 import { getGatewayToken } from './gateway-token.service.js';
 import type { ApiEnvelope } from '../utils/response.js';
 
@@ -63,7 +64,12 @@ export async function gatewayRequest<T>(
     'content-type': 'application/json',
   };
   if (requestId) headers['x-request-id'] = requestId;
-  if (userId) headers.authorization = getGatewayToken(userId);
+  if (userId) {
+    const token = getGatewayToken(userId);
+    headers.authorization = token;
+    // 网关要求任何带令牌的请求都附 DPoP proof，且 proof 的 jkt 必须等于令牌 cnf.jkt
+    headers.dpop = buildDpopProof(method, path, token);
+  }
 
   const response = await fetchWithTimeout(buildUrl(path, query), {
     method,

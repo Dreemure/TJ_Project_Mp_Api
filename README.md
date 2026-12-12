@@ -214,7 +214,7 @@ node scripts/verify-cluster.mjs
 |:--|:--|:--|
 | 小程序请求路径 | **直连 BFF** | BFF 再经 Java 网关调用领域服务 |
 | 用户 token | BFF HS256 token（30 分钟 + refresh 轮换） | 网关 RS256 token |
-| 下游身份 | BFF 生成 5 分钟 RS256 token，前端不可见 | 网关验签后注入 `user-info` |
+| 下游身份 | BFF 生成 5 分钟 RS256 委托 token（带 `cnf.jkt`），每个请求附 DPoP proof，前端不可见 | 网关验签并校验 proof 后注入 `user-info` |
 | 封装的响应 | `{code,msg,data,requestId}` —— **刻意与 `R<T>` 一致** | `R<T>` 同形 |
 | 业务数据 | 通过网关调用 `tj-course/search/learning/trade/pay/user` | 各自领域服务拥有数据 |
 | 自有数据 | **仅 `tj_user.mp_account`** + Redis 会话/限流 state | 自己的业务表 |

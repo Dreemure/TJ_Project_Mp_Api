@@ -9,6 +9,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { env } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
+import { dpopJkt } from './dpop.service.js';
 
 interface CachedToken {
   token: string;
@@ -76,6 +77,8 @@ export function getGatewayToken(userId: string): string {
     type: 2,
     tokenType: 'access',
     loginScope: 'user',
+    // DPoP：把 BFF 进程内 EC 公钥的指纹写进 cnf，网关按它校验每请求 proof 的 jkt
+    cnf: { jkt: dpopJkt },
     iat: now,
     exp: expiresAt,
   };
