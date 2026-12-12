@@ -130,6 +130,9 @@ export function startMockWx(resolveCode, port = Number(process.env.MOCK_WX_PORT 
 
 /** 从登录/刷新响应里取出令牌，并顺带断言"老字段还在"（向后兼容的回归保护） */
 export function tokensOf(response) {
+  if (!response) {
+    return {};
+  }
   return {
     token: response.json?.data?.token,
     expiresIn: response.json?.data?.expiresIn,

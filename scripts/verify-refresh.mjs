@@ -21,6 +21,7 @@
  *    不会与真实数据混淆。
  */
 import mysql from 'mysql2/promise';
+import Redis from 'ioredis';
 import { config as loadDotenv } from 'dotenv';
 import { api, check, finishAndExit, note, section, skip, sleep, startMockWx, summary, tokensOf } from './lib/harness.mjs';
 
@@ -48,6 +49,31 @@ function resolveCode(code) {
     return { errcode: 40029, errmsg: 'invalid code' };
   }
   return { openid: MOCK_OPENID, session_key: 'mock-session-key', unionid: null };
+}
+
+const redis = new Redis({
+  host: process.env.REDIS_HOST || '127.0.0.1',
+  port: Number(process.env.REDIS_PORT || 6379),
+  password: process.env.REDIS_PASSWORD || undefined,
+  db: Number(process.env.REDIS_DB || 0),
+});
+redis.on('error', () => {});
+
+/**
+ * 登录前先拿一张验证码：图片由服务端生成，答案在这里直连 Redis 读回来。
+ * （服务端校验时用 GETDEL，一次性消费。）
+ */
+async function loginWithCaptcha(code = MOCK_CODE) {
+  const issued = await api(BASE, '/api/auth/captcha');
+  const captchaId = issued.json?.data?.captchaId;
+  const captchaCode = captchaId ? await redis.get(`mp:captcha:${captchaId}`) : null;
+  if (!captchaId || !captchaCode) {
+    throw new Error(`取验证码失败：HTTP ${issued.status} ${String(issued.text).slice(0, 200)}`);
+  }
+  return api(BASE, '/api/auth/wx-login', {
+    method: 'POST',
+    body: { code, captchaId, captchaCode },
+  });
 }
 
 /** token 是不是"自包含的 JWT"：三段式 **且** 载荷能 base64url 解出 JSON 对象 */
@@ -106,7 +132,7 @@ async function main() {
         return;
       }
 
-      const login = await api(BASE, '/api/auth/wx-login', { method: 'POST', body: { code: MOCK_CODE } });
+      const login = await loginWithCaptcha();
       note(`POST /api/auth/wx-login -> HTTP ${login.status}`);
       check('微信登录成功（走的是真实 code2session → 建号 → 签发链路）', login.status === 200, login.text.slice(0, 300));
 
@@ -192,7 +218,7 @@ async function main() {
     // ==================== 4) 并发刷新：服务端语义 ====================
     section('4) 并发使用同一个 refresh token：服务端只放行 1 个（前端因此必须单飞）');
     {
-      const login = await api(BASE, '/api/auth/wx-login', { method: 'POST', body: { code: MOCK_CODE } });
+      const login = await loginWithCaptcha();
       const tokens = tokensOf(login);
       check('重新登录拿到新的一条会话链', login.status === 200 && typeof tokens.refreshToken === 'string');
 
@@ -222,9 +248,9 @@ async function main() {
     section('5) 登出：撤销会话及其访问和刷新凭证');
     {
       // 5.1 带 refreshToken 登出：只吊销这一条链
-      const loginA = await api(BASE, '/api/auth/wx-login', { method: 'POST', body: { code: MOCK_CODE } });
+      const loginA = await loginWithCaptcha();
       const a = tokensOf(loginA);
-      const loginB = await api(BASE, '/api/auth/wx-login', { method: 'POST', body: { code: MOCK_CODE } });
+      const loginB = await loginWithCaptcha();
       const b = tokensOf(loginB);
       check('同一账号存在两条会话链（模拟两台设备）', loginA.status === 200 && loginB.status === 200);
 
@@ -252,7 +278,7 @@ async function main() {
       check('另一台设备仍可刷新', bAfter.status === 200, `HTTP ${bAfter.status}`);
 
       // 5.2 不带 body 登出（老客户端 / verify-api.mjs 的调用方式）：必须仍然 200，且吊销全部会话
-      const loginC = await api(BASE, '/api/auth/wx-login', { method: 'POST', body: { code: MOCK_CODE } });
+      const loginC = await loginWithCaptcha();
       const c = tokensOf(loginC);
       const bCurrent = tokensOf(bAfter).refreshToken;
       const logoutNoBody = await api(BASE, '/api/auth/logout', { method: 'POST', token: c.token });
@@ -282,7 +308,7 @@ async function main() {
       });
       check('带 Redis 键分隔符的 token 被格式校验挡住（键注入防护）', injection.status === 400, `HTTP ${injection.status}`);
 
-      const login = await api(BASE, '/api/auth/wx-login', { method: 'POST', body: { code: MOCK_CODE } });
+      const login = await loginWithCaptcha();
       const t = tokensOf(login);
       const wrongIssuer = await api(BASE, '/api/auth/me', { token: `${t.token}x` });
       check('篡改过的访问令牌 → 401（签名校验没被 refresh 改造破坏）', wrongIssuer.status === 401, `HTTP ${wrongIssuer.status}`);
@@ -291,7 +317,7 @@ async function main() {
     // ==================== 7) 账号被禁用后不能再续期 ====================
     section('7) 账号被禁用：refresh 也必须失败（否则封禁可以被续期绕过）');
     {
-      const login = await api(BASE, '/api/auth/wx-login', { method: 'POST', body: { code: MOCK_CODE } });
+      const login = await loginWithCaptcha();
       const t = tokensOf(login);
       await conn.query('UPDATE `tj_user`.`mp_account` SET status = 0 WHERE openid = ?', [MOCK_OPENID]);
       const disabled = await api(BASE, '/api/auth/refresh', { method: 'POST', body: { refreshToken: t.refreshToken } });
@@ -312,6 +338,7 @@ async function main() {
     await mock.close();
     if (!loggedIn) note('（本次没有成功登录过，可能与 WX_CODE2SESSION_URL 配置有关）');
     await conn.end();
+    await redis.quit();
     finishAndExit(summary());
   }
 }
