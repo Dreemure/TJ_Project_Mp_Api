@@ -346,7 +346,7 @@ async function loadTeachers(ids: string[]): Promise<Array<{
   intro: string | null;
 }>> {
   if (ids.length === 0) return [];
-  const users = await gatewayRequest<JavaUser[]>('/user/v2/users/public-list', {
+  const users = await gatewayRequest<JavaUser[]>('/user/v2/users/list', {
     userId: env.gateway.anonymousUserId,
     query: { ids: ids.join(',') },
   });
