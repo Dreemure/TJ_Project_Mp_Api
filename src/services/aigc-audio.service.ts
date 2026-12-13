@@ -3,7 +3,7 @@ import { getGatewayToken } from './gateway-token.service.js';
 import { AppError } from '../utils/errors.js';
 
 export async function forwardAiAudio(userId: string, path: '/audio/stt' | '/audio/tts-stream', body: FormData | string): Promise<Response> {
-  const headers: Record<string, string> = { authorization: getGatewayToken(userId) };
+  const headers: Record<string, string> = { authorization: await getGatewayToken(userId) };
   if (typeof body === 'string') headers['content-type'] = 'text/plain; charset=utf-8';
   const response = await fetch(env.gateway.baseUrl.replace(/\/+$/, '') + '/aigc' + path, {
     method: 'POST', headers, body, signal: AbortSignal.timeout(60000),

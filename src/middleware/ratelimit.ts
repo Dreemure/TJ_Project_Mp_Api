@@ -3,11 +3,12 @@
  *
  * ── 三条设计前提，每一条都决定了实现形态 ──
  *
- * 1. **计数必须走 Redis，不能用进程内存。**
+ * 1. **计数默认必须走 Redis，不能用进程内存。**
  *    本服务是 cluster 多进程（默认 min(核数, 8) 个 worker）。
  *    进程内存里的计数器是"每个 worker 各限一份"，实际阈值会被静默放大成
  *    `阈值 × worker 数` —— 这类 bug 在单进程调试时**完全看不出来**，
- *    上线后等于没有限流。所以这里一个内存计数器都没有。
+ *    上线后等于没有限流。所以只要配置了 Redis，一个内存计数器都不用。
+ *    只有在**完全没配 Redis**（本地开发）时才退回内存实现，并打一条 warn。
  *
  * 2. **三个维度：按 IP、按账号、按业务用户。**
  *    只按 IP：一个 NAT 出口（学校/公司）后面的正常用户会互相挤掉配额；
@@ -41,13 +42,17 @@
  */
 import { Elysia } from 'elysia';
 import { env } from '../config/env.js';
-import { getRedis, isRedisReady } from '../db/redis.js';
+import {
+  getCoordinationStore,
+  type CoordinationStore,
+} from '../db/coordination.js';
+import { isRedisReady } from '../db/redis.js';
 import { AppError } from '../utils/errors.js';
 import { logger } from '../utils/logger.js';
 import { clientIpOf, UNKNOWN_IP } from '../utils/client-ip.js';
 import { extractBearer, verifyToken } from '../utils/jwt.js';
 
-export type RateLimitClass = 'login' | 'refresh' | 'read' | 'write';
+export type RateLimitClass = 'captcha' | 'login' | 'refresh' | 'read' | 'write';
 
 interface WindowRule {
   /** 窗口长度（秒） */
@@ -67,14 +72,25 @@ interface ClassRule {
 /**
  * 各档位的阈值。数字来自 `.env`，理由写在 `.env.example`；
  * 这里只说明**为什么分档**：
+ *   · captcha —— 未登录可访问、每次生成都要写 Redis + 画 PNG，按 IP 单独限；
  *   · login   —— 未认证入口，可被用来暴力试 code / 撞库，最严；
  *   · refresh —— 正常客户端 30 分钟才用一次，任何高频都必属异常，很严；
  *   · read    —— 首页一次要打 4~6 个接口，浏览行为天然高频，最宽；
  *   · write   —— 用户主动动作（下单/上报进度），量级小但**代价大**，中等。
  */
 function classRules(): Record<RateLimitClass, ClassRule> {
-  const { login, refresh, read, write } = env.ratelimit;
+  const { captcha, login, refresh, read, write } = env.ratelimit;
   return {
+    /**
+     * 图形验证码：未登录可访问，生成 PNG + 写 Redis，必须按 IP 限流。
+     * 10/分钟 与登录档一致：正常用户一分钟不会点十次，攻击者却可以拿它
+     * 刷 Redis 写入和 CPU（画图）；不限制等于给了一个免费资源放大器。
+     */
+    captcha: {
+      ip: [{ seconds: 60, limit: captcha.perMinute, label: 'captcha/1m' }],
+      account: [],
+      user: [],
+    },
     login: {
       // ⚠️ 账号维度为空：登录请求里没有可信的身份标识（code 是一次性的、手机号还没换到），
       // 能用的只有 IP。这不是偷懒，是这个接口在**认证之前**的固有约束。
@@ -118,6 +134,8 @@ const EXEMPT_PREFIXES = ['/health', '/version', '/metrics'];
 /** 登录类接口：严档。**必须精确匹配**，不能用前缀 —— 否则 `/api/auth/me` 也会被算成登录 */
 const LOGIN_PATHS = new Set(['/api/auth/wx-login', '/api/auth/phone-login']);
 const REFRESH_PATHS = new Set(['/api/auth/refresh']);
+/** 验证码：未登录可访问、有生成成本，单独一档 */
+const CAPTCHA_PATHS = new Set(['/api/auth/captcha']);
 
 function normalizePath(pathname: string): string {
   // strictPath: false 让 `/x` 与 `/x/` 是同一个路由，计数也必须归并到同一个键
@@ -125,34 +143,35 @@ function normalizePath(pathname: string): string {
   return trimmed === '' ? '/' : trimmed;
 }
 
-function classify(method: string, pathname: string): RateLimitClass | null {
+/** 路由 -> 限流档位；null 表示豁免。导出仅供单测直接断言分类结果。 */
+export function classifyRateLimit(method: string, pathname: string): RateLimitClass | null {
   const path = normalizePath(pathname);
   if (EXEMPT_PREFIXES.some((prefix) => path === prefix || path.startsWith(`${prefix}/`))) return null;
+  if (CAPTCHA_PATHS.has(path)) return 'captcha';
   if (LOGIN_PATHS.has(path)) return 'login';
   if (REFRESH_PATHS.has(path)) return 'refresh';
   return method === 'GET' || method === 'HEAD' || method === 'OPTIONS' ? 'read' : 'write';
 }
 
 /**
- * 原子计数：INCR，首次写入时挂 EXPIRE，并回传剩余 TTL。
+ * 计数存储。默认走 `getCoordinationStore()`：
+ *   - 配了 Redis → Redis（Lua 原子的 INCR + 首次 EXPIRE）；
+ *   - 没配 Redis → 进程内存（**仅单进程有效**，本地开发用）。
  *
- * ⚠️ 为什么必须是 Lua 而不是 `INCR` + `EXPIRE` 两条命令：
- * 两条命令之间存在一个窗口 —— 如果进程在 `INCR` 之后、`EXPIRE` 之前挂掉，
- * 这个键就**永远不过期**，该客户端此后被永久限流（而且没人知道为什么）。
- * Lua 脚本在 Redis 里单线程执行，要么都发生要么都不发生。
+ * ⚠️ 配了 Redis 但 Redis 不可用时**不会**退回内存：那会把"每 IP 10 次/分钟"
+ * 静默放大成"每 worker 10 次/分钟"，正是这次审计要修的问题。此时按
+ * `RATE_LIMIT_FAIL_MODE` 返回 503 或（读接口）放行。
  */
-const CONSUME_SCRIPT = `
-local current = redis.call('INCR', KEYS[1])
-if current == 1 then
-  redis.call('EXPIRE', KEYS[1], ARGV[1])
-end
-local ttl = redis.call('TTL', KEYS[1])
-if ttl < 0 then
-  redis.call('EXPIRE', KEYS[1], ARGV[1])
-  ttl = ARGV[1]
-end
-return {current, ttl}
-`;
+let storeOverride: CoordinationStore | null = null;
+
+/** 仅供单测注入内存/假 Redis，避免测试依赖真实 Redis */
+export function setRateLimitStoreForTest(store: CoordinationStore | null): void {
+  storeOverride = store;
+}
+
+function rateLimitStore(): CoordinationStore {
+  return storeOverride ?? getCoordinationStore();
+}
 
 /** 键名：`mp:rl:<档位>:<窗口>:<维度>:<主体>` —— 维度写进键里，便于线上按维度排查 */
 function counterKey(cls: RateLimitClass, rule: WindowRule, subject: string): string {
@@ -164,8 +183,11 @@ let degradedLogged = false;
 
 function applyFailurePolicy(reason: string, subject: string, cls: RateLimitClass): void {
   if (env.ratelimit.failMode === 'closed' || cls !== 'read') {
+    const policy = env.ratelimit.failMode === 'closed'
+      ? 'RATE_LIMIT_FAIL_MODE=closed，宁可拒绝也不放行'
+      : '认证/刷新/写接口在故障窗口按失败即拒绝处理';
     throw AppError.rateLimitUnavailable(
-      '限流计数暂时不可用（RATE_LIMIT_FAIL_MODE=closed，宁可拒绝也不放行），请稍后重试'
+      `限流计数暂时不可用（${policy}），请稍后重试`,
     );
   }
   if (!degradedLogged) {
@@ -182,23 +204,13 @@ function applyFailurePolicy(reason: string, subject: string, cls: RateLimitClass
   }
 }
 
-interface ConsumeResult {
-  count: number;
-  ttl: number;
-}
-
-async function consume(key: string, seconds: number): Promise<ConsumeResult> {
-  const raw = await getRedis().eval(CONSUME_SCRIPT, 1, key, String(seconds));
-  const result = Array.isArray(raw) ? raw : [];
-  return { count: Number(result[0] ?? 0), ttl: Number(result[1] ?? seconds) };
-}
-
 /**
  * 对某一维度执行该档位的全部窗口规则。
  *
  * @returns 触发限流时返回 `{ retryAfter, rule }`，否则 null
  */
 async function enforceDimension(
+  store: CoordinationStore,
   cls: RateLimitClass,
   dimension: 'ip' | 'account' | 'user',
   subject: string,
@@ -207,7 +219,7 @@ async function enforceDimension(
   let blocked: { retryAfter: number; limit: number; rule: string } | null = null;
 
   for (const rule of rules) {
-    const { count, ttl } = await consume(counterKey(cls, rule, subject), rule.seconds);
+    const { count, ttl } = await store.consume(counterKey(cls, rule, subject), rule.seconds);
     if (count > rule.limit) {
       // 多个窗口同时超限时取**最大**的 TTL：客户端要等到最严的那条也放行才有意义
       const retryAfter = Math.max(1, ttl);
@@ -233,20 +245,23 @@ export async function enforceRateLimit(request: Request): Promise<void> {
   if (!env.ratelimit.enabled) return;
 
   const url = new URL(request.url);
-  const cls = classify(request.method, url.pathname);
+  const cls = classifyRateLimit(request.method, url.pathname);
   if (cls === null) return;
 
   const rules = classRules()[cls];
   const ip = clientIpOf(request);
   const ipSubject = `ip:${ip}`;
+  const store = rateLimitStore();
 
-  if (!isRedisReady()) {
+  // 配了 Redis 但连接未就绪：按失败策略处理。没配 Redis 时 store 是内存实现，
+  // 不走这一分支（本地开发不需要 Redis 也能用限流）。
+  if (store.mode === 'redis' && !isRedisReady()) {
     applyFailurePolicy('redis-not-ready', ipSubject, cls);
     return;
   }
 
   try {
-    const ipBlocked = await enforceDimension(cls, 'ip', ipSubject, rules.ip);
+    const ipBlocked = await enforceDimension(store, cls, 'ip', ipSubject, rules.ip);
     if (ipBlocked) {
       logger.warn('触发限流', {
         scope: 'ip',
@@ -273,6 +288,7 @@ export async function enforceRateLimit(request: Request): Promise<void> {
       if (claims !== null) {
         if (rules.account.length > 0) {
           const accountBlocked = await enforceDimension(
+            store,
             cls,
             'account',
             `acct:${claims.accountId}`,
@@ -298,7 +314,7 @@ export async function enforceRateLimit(request: Request): Promise<void> {
         }
 
         if (rules.user.length > 0 && claims.userId !== null) {
-          const userBlocked = await enforceDimension(cls, 'user', `user:${claims.userId}`, rules.user);
+          const userBlocked = await enforceDimension(store, cls, 'user', `user:${claims.userId}`, rules.user);
           if (userBlocked) {
             logger.warn('触发限流', {
               scope: 'user',
@@ -382,11 +398,15 @@ export function describeRateLimit(): Record<string, unknown> {
     enabled: true,
     failMode: env.ratelimit.failMode,
     trustProxy: env.ratelimit.trustProxy,
+    /** redis = 多副本共享计数；memory = 未配置 Redis 的单进程降级 */
+    store: rateLimitStore().mode,
+    captcha: `${env.ratelimit.captcha.perMinute}/min（按 IP）`,
     login: `${env.ratelimit.login.perMinute}/min, ${env.ratelimit.login.perHour}/h（按 IP）`,
     refresh: `${env.ratelimit.refresh.perMinute}/min, ${env.ratelimit.refresh.perHour}/h（按 IP）`,
     read: `${env.ratelimit.read.perMinute}/min（按 IP 与账号各一份）+ ${env.ratelimit.user.perMinute}/min（按用户）`,
     write: `${env.ratelimit.write.perMinute}/min（按 IP 与账号各一份）+ ${env.ratelimit.user.perMinute}/min（按用户）`,
     user: `${env.ratelimit.user.perMinute}/min（按业务用户 uid，读写共用；登录/刷新不参与）`,
+    note: 'captcha/login/refresh 只按 IP（认证前没有可信账号）；探针 /health、/version、/metrics 豁免',
   };
 }
 

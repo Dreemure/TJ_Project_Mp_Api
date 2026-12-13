@@ -74,6 +74,30 @@ function portSharingMode(): PortSharingMode {
   throw new Error(`环境变量 MP_PORT_SHARING 只能是 auto/reuseport/proxy，当前值为 "${raw}"`);
 }
 
+/**
+ * Redis 连接串。`REDIS_URL` 优先于 host/port/db（云托管 Redis 通常只给一个 URL）。
+ * 在这里就校验协议，避免 ioredis 在第一次请求时才抛一个看不懂的解析错误。
+ */
+function redisUrl(): string {
+  const raw = str('REDIS_URL');
+  if (raw === '') return '';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'redis:' && parsed.protocol !== 'rediss:') {
+      throw new Error('协议必须是 redis:// 或 rediss://');
+    }
+  } catch (e) {
+    throw new Error(
+      `环境变量 REDIS_URL 不是合法的 Redis 连接串：${e instanceof Error ? e.message : String(e)}`
+    );
+  }
+  return raw;
+}
+
+const REDIS_URL = redisUrl();
+/** 显式配置了任何一项 Redis 连接信息，就认为部署者打算用 Redis */
+const REDIS_CONFIGURED = REDIS_URL !== '' || str('REDIS_HOST') !== '' || str('REDIS_PORT') !== '';
+
 export const env = {
   nodeEnv: str('NODE_ENV', 'development'),
   isProduction: str('NODE_ENV', 'development') === 'production',
@@ -104,6 +128,12 @@ export const env = {
     accessLog: bool('OBSERVABILITY_ACCESS_LOG', true),
     /** 超过该耗时的请求用 warn 级别打日志，便于直接 grep 性能问题 */
     slowRequestMs: int('OBSERVABILITY_SLOW_REQUEST_MS', 1000),
+    /**
+     * 指标计数在 Redis 里的保留时长（秒）。每次自增都会顺带刷新 TTL，
+     * 所以它是"最近多久没有流量就丢弃"的滑动保留，而不是固定从启动算起。
+     * 7 天足够覆盖一个发布周期，也能让废弃的 worker 计数自然消失。
+     */
+    metricsRetentionSeconds: int('METRICS_RETENTION_SECONDS', 7 * 24 * 3600),
   },
 
   mysql: {
@@ -119,6 +149,16 @@ export const env = {
   },
 
   redis: {
+    /** 连接串优先；非空时忽略 host/port/password/db（db 由 URL 路径指定） */
+    url: REDIS_URL,
+    /**
+     * 是否显式配置了 Redis。
+     *
+     * false 时，限流计数、委托令牌缓存、HTTP 指标全部退回**进程内存**实现，
+     * 并在启动日志里打一条 warn —— 本地开发不需要起 Redis；
+     * 多副本部署必须配置，否则每个 worker 各算各的。
+     */
+    configured: REDIS_CONFIGURED,
     host: str('REDIS_HOST', '127.0.0.1'),
     port: int('REDIS_PORT', 6380),
     password: str('REDIS_PASSWORD', ''),
@@ -141,9 +181,32 @@ export const env = {
       'GATEWAY_JWT_PRIVATE_KEY_PATH',
       '../TJ_Project_Api/docker/keys/mp-gateway-jwt-private.pem',
     ),
+    /**
+     * DPoP 绑定私钥（EC P-256，PKCS#8 PEM）。留空时每个进程启动时生成一把临时密钥。
+     *
+     * ⚠️ 多副本必须配置同一个文件：委托令牌的 cnf.jkt 绑定这把公钥，
+     * 不同副本用不同密钥时，A 副本签的令牌到 B 副本会被网关拒绝。
+     * 配了同一个文件后，Redis 里的委托令牌缓存才能跨副本复用。
+     */
+    dpopPrivateKeyPath: str('GATEWAY_DPOP_PRIVATE_KEY_PATH'),
     issuer: str('GATEWAY_JWT_ISSUER', 'tj-mp-gateway'),
     tokenTtlSeconds: int('GATEWAY_TOKEN_TTL_SECONDS', 300),
+    /** 单次上游调用的超时（毫秒）；调用方可按请求再覆盖（只允许更小值） */
     timeoutMs: int('GATEWAY_TIMEOUT_MS', 8000),
+    /** 幂等请求（GET/HEAD）遇到网络错误/超时/5xx 时的最大重试次数（不含首次） */
+    maxRetries: int('GATEWAY_MAX_RETRIES', 1),
+    /** 两次尝试之间的固定退避（毫秒）；0 表示立即重试 */
+    retryDelayMs: int('GATEWAY_RETRY_DELAY_MS', 120),
+    /** 熔断阈值：连续多少次失败后打开熔断（每个 worker 各持一份状态） */
+    circuitFailureThreshold: int('GATEWAY_CIRCUIT_FAILURE_THRESHOLD', 5),
+    /** 熔断打开时长（毫秒）；到期后进入半开，只放一个探测请求 */
+    circuitOpenMs: int('GATEWAY_CIRCUIT_OPEN_MS', 30_000),
+    /** /health 探测网关 /actuator/health 的超时（毫秒），独立于业务超时 */
+    readinessTimeoutMs: int('GATEWAY_READINESS_TIMEOUT_MS', 3_000),
+    /** GET 缓存回源失败时，过期数据的最短保留时长（秒）；实际值取 max(它, ttl*5) */
+    cacheStaleMinSeconds: int('GATEWAY_CACHE_STALE_MIN_SECONDS', 300),
+    /** 过期数据保留上限（秒），防止一个超长 TTL 把 Redis 撑爆 */
+    cacheStaleMaxSeconds: int('GATEWAY_CACHE_STALE_MAX_SECONDS', 7 * 86_400),
     roleId: int('GATEWAY_ROLE_ID', 2),
     roleName: str('GATEWAY_ROLE_NAME', 'student'),
     /** 公开课程/搜索接口的 BFF 系统身份；0 表示匿名，不读写个人数据。 */
@@ -193,6 +256,14 @@ export const env = {
     })(),
     login: { perMinute: int('RATE_LIMIT_LOGIN_PER_MINUTE', 10), perHour: int('RATE_LIMIT_LOGIN_PER_HOUR', 60) },
     refresh: { perMinute: int('RATE_LIMIT_REFRESH_PER_MINUTE', 20), perHour: int('RATE_LIMIT_REFRESH_PER_HOUR', 120) },
+    /**
+     * 图形验证码：每 IP 每分钟 10 次。
+     *
+     * 为什么要单独一条：验证码本身不需要登录，但生成一张 PNG 要画图 + 写 Redis，
+     * 且它是登录链路的上游 —— 不限制时攻击者可以拿它当免费的图片生成/Redis 写入接口。
+     * 10/分钟 与登录档一致：正常人不会一分钟点十次验证码，而多设备/重试仍有富余。
+     */
+    captcha: { perMinute: int('RATE_LIMIT_CAPTCHA_PER_MINUTE', 10) },
     read: { perMinute: int('RATE_LIMIT_READ_PER_MINUTE', 240) },
     write: { perMinute: int('RATE_LIMIT_WRITE_PER_MINUTE', 60) },
     /**
@@ -276,6 +347,11 @@ export function assertRequiredConfig(): void {
       `OBSERVABILITY_SLOW_REQUEST_MS 必须在 1~600000 毫秒之间，当前值为 ${env.observability.slowRequestMs}`
     );
   }
+  if (env.observability.metricsRetentionSeconds < 60 || env.observability.metricsRetentionSeconds > 30 * 86_400) {
+    problems.push(
+      `METRICS_RETENTION_SECONDS 必须在 60~2592000 秒之间，当前值为 ${env.observability.metricsRetentionSeconds}`
+    );
+  }
 
   if (env.aigcQueue.maxConcurrent < 1 || env.aigcQueue.maxConcurrent > 128) {
     problems.push('AIGC_QUEUE_MAX_CONCURRENT 必须在 1~128 之间');
@@ -298,6 +374,39 @@ export function assertRequiredConfig(): void {
   }
   if (env.gateway.timeoutMs < 500 || env.gateway.timeoutMs > 60000) {
     problems.push(`GATEWAY_TIMEOUT_MS 必须在 500~60000 之间，当前值为 ${env.gateway.timeoutMs}`);
+  }
+  if (env.gateway.maxRetries < 0 || env.gateway.maxRetries > 5) {
+    problems.push(`GATEWAY_MAX_RETRIES 必须在 0~5 之间，当前值为 ${env.gateway.maxRetries}`);
+  }
+  if (env.gateway.retryDelayMs < 0 || env.gateway.retryDelayMs > 5000) {
+    problems.push(`GATEWAY_RETRY_DELAY_MS 必须在 0~5000 之间，当前值为 ${env.gateway.retryDelayMs}`);
+  }
+  if (env.gateway.circuitFailureThreshold < 1 || env.gateway.circuitFailureThreshold > 100) {
+    problems.push(
+      `GATEWAY_CIRCUIT_FAILURE_THRESHOLD 必须在 1~100 之间，当前值为 ${env.gateway.circuitFailureThreshold}`
+    );
+  }
+  if (env.gateway.circuitOpenMs < 1000 || env.gateway.circuitOpenMs > 600_000) {
+    problems.push(`GATEWAY_CIRCUIT_OPEN_MS 必须在 1000~600000 之间，当前值为 ${env.gateway.circuitOpenMs}`);
+  }
+  if (env.gateway.readinessTimeoutMs < 500 || env.gateway.readinessTimeoutMs > 30_000) {
+    problems.push(
+      `GATEWAY_READINESS_TIMEOUT_MS 必须在 500~30000 之间，当前值为 ${env.gateway.readinessTimeoutMs}`
+    );
+  }
+  if (env.gateway.cacheStaleMinSeconds < 0 || env.gateway.cacheStaleMinSeconds > 86_400) {
+    problems.push(
+      `GATEWAY_CACHE_STALE_MIN_SECONDS 必须在 0~86400 之间，当前值为 ${env.gateway.cacheStaleMinSeconds}`
+    );
+  }
+  if (
+    env.gateway.cacheStaleMaxSeconds < env.gateway.cacheStaleMinSeconds ||
+    env.gateway.cacheStaleMaxSeconds > 30 * 86_400
+  ) {
+    problems.push(
+      `GATEWAY_CACHE_STALE_MAX_SECONDS 必须在 GATEWAY_CACHE_STALE_MIN_SECONDS~2592000 之间，` +
+        `当前值为 ${env.gateway.cacheStaleMaxSeconds}（min=${env.gateway.cacheStaleMinSeconds}）`
+    );
   }
 
   if (env.business.pageSizeMax < env.business.pageSizeDefault) {
@@ -337,6 +446,7 @@ export function assertRequiredConfig(): void {
     ['RATE_LIMIT_LOGIN_PER_HOUR', env.ratelimit.login.perHour],
     ['RATE_LIMIT_REFRESH_PER_MINUTE', env.ratelimit.refresh.perMinute],
     ['RATE_LIMIT_REFRESH_PER_HOUR', env.ratelimit.refresh.perHour],
+    ['RATE_LIMIT_CAPTCHA_PER_MINUTE', env.ratelimit.captcha.perMinute],
     ['RATE_LIMIT_READ_PER_MINUTE', env.ratelimit.read.perMinute],
     ['RATE_LIMIT_WRITE_PER_MINUTE', env.ratelimit.write.perMinute],
     ['RATE_LIMIT_USER_PER_MINUTE', env.ratelimit.user.perMinute],
@@ -382,13 +492,20 @@ export function describeConfig(): Record<string, unknown> {
     concurrency: env.concurrency,
     portSharing: env.portSharing,
     mysql: `${env.mysql.user}@${env.mysql.host}:${env.mysql.port} pool=${env.mysql.poolSize}`,
-    redis: `${env.redis.host}:${env.redis.port}/${env.redis.db}`,
-    gateway: `${env.gateway.baseUrl} (issuer=${env.gateway.issuer})`,
+    redis: env.redis.configured
+      ? env.redis.url !== ''
+        ? '(REDIS_URL)'
+        : `${env.redis.host}:${env.redis.port}/${env.redis.db}`
+      : '(未配置，使用进程内存实现)',
+    gateway: `${env.gateway.baseUrl} (issuer=${env.gateway.issuer} timeout=${env.gateway.timeoutMs}ms ` +
+      `retries=${env.gateway.maxRetries} circuit=${env.gateway.circuitFailureThreshold}次/${env.gateway.circuitOpenMs}ms ` +
+      `dpop=${env.gateway.dpopPrivateKeyPath === '' ? 'ephemeral' : 'shared-key'})`,
     jwtSecret: mask(env.auth.jwtSecret),
     token: `access=${env.auth.expireSeconds}s refresh=${env.auth.refreshExpireSeconds}s`,
     rateLimit: env.ratelimit.enabled
       ? `on failMode=${env.ratelimit.failMode} login=${env.ratelimit.login.perMinute}/min+` +
-        `${env.ratelimit.login.perHour}/h read=${env.ratelimit.read.perMinute}/min write=${env.ratelimit.write.perMinute}/min ` +
+        `${env.ratelimit.login.perHour}/h captcha=${env.ratelimit.captcha.perMinute}/min ` +
+        `read=${env.ratelimit.read.perMinute}/min write=${env.ratelimit.write.perMinute}/min ` +
         `user=${env.ratelimit.user.perMinute}/min`
       : 'off',
     http: `maxBodyBytes=${env.http.maxBodyBytes} accessLog=${env.observability.accessLog} ` +

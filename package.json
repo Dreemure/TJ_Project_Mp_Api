@@ -15,6 +15,7 @@
     "start": "node dist/index.js",
     "start:single": "node dist/worker.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --import tsx --test test/coordination.test.ts test/delegation-token-cache.test.ts test/rate-limit.test.ts test/metrics.test.ts",
     "openapi": "node scripts/generate-openapi.mjs",
     "verify:openapi": "node scripts/verify-openapi.mjs",
     "verify:gateway-token": "node scripts/verify-gateway-token.mjs",

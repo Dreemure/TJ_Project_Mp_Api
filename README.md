@@ -88,19 +88,41 @@ node scripts/verify-cluster.mjs
 | `JWT_SECRET` | **是** | ≥32 字符，否则**拒绝启动** |
 | `JWT_EXPIRE_SECONDS` | 否 | 访问令牌有效期，默认 **1800（30 分钟）**。⚠️ 曾默认 7 天，理由见 `docs/architecture.md` 第十节 |
 | `JWT_REFRESH_EXPIRE_SECONDS` | 否 | refresh 会话有效期，默认 **2592000（30 天）**。必须大于上面的值 |
-| `RATE_LIMIT_*` | 否 | 限流开关/阈值/降级策略，**默认开启**（登录 10/分+60/时，读 240/分，写 60/分）。理由见 `.env.example` |
+| `RATE_LIMIT_*` | 否 | 限流开关/阈值/降级策略，**默认开启**（验证码 10/分、登录 10/分+60/时、读 240/分、写 60/分）。理由见 `.env.example` |
 | `MYSQL_*` | 否 | 默认 `root@127.0.0.1:3306`；`MYSQL_DB_*` 配分库名 |
 | `MYSQL_POOL_SIZE` / `MYSQL_CONNECT_TIMEOUT_MS` | 否 | 默认 `5` / `3000`。⚠️ **每个 worker 各持一个池**，worker 数 × 池大小 = 实际连接数 |
-| `REDIS_*` | 否 | 本机默认 `127.0.0.1:6380`，Kubernetes 使用 `tj-mp-redis:6379` |
+| `REDIS_URL` / `REDIS_*` | 否 | `REDIS_URL` 优先；未配置时用 host/port/password/db。完全没配 Redis 会退回进程内存（仅单进程），多副本必须配 |
 | `AIGC_QUEUE_*` | 否 | AI 文字回复共用队列，默认并发 4、等待 32、最多等 4 秒。所有 BFF 实例使用相同配置 |
 | `GATEWAY_BASE_URL` | 否 | Java 网关地址，默认 `http://127.0.0.1:10010` |
 | `GATEWAY_JWT_PRIVATE_KEY_PATH` | **是** | BFF 专用 RS256 私钥。K8s 从 `mp-gateway-signing-key` 挂载 |
 | `GATEWAY_JWT_ISSUER` | 否 | 固定使用网关认可的 `tj-mp-gateway` |
 | `GATEWAY_TOKEN_TTL_SECONDS` | 否 | 下游 token TTL，默认 300 秒，前端不可见 |
+| `GATEWAY_TIMEOUT_MS` | 否 | 单次上游调用超时，默认 8000ms，范围 500~60000 |
+| `GATEWAY_DPOP_PRIVATE_KEY_PATH` | 多副本**是** | DPoP EC P-256 私钥文件。多副本必须挂同一把，否则令牌缓存无法跨副本复用；本地可留空用临时密钥 |
+| `GATEWAY_MAX_RETRIES` / `GATEWAY_RETRY_DELAY_MS` | 否 | 幂等请求重试次数（默认 1，0~5）与固定退避（默认 120ms，0~5000） |
+| `GATEWAY_READINESS_TIMEOUT_MS` | 否 | `/health` 探测网关的超时，默认 3000ms，范围 500~30000 |
+| `GATEWAY_CIRCUIT_FAILURE_THRESHOLD` / `GATEWAY_CIRCUIT_OPEN_MS` | 否 | 熔断阈值（默认 5 次，1~100）与打开时长（默认 30000ms）。状态按 worker 各自持有 |
+| `GATEWAY_CACHE_STALE_MIN_SECONDS` / `GATEWAY_CACHE_STALE_MAX_SECONDS` | 否 | 回源失败时过期缓存保留下限（默认 300s）与上限（默认 604800s） |
+| `METRICS_RETENTION_SECONDS` | 否 | 指标键在 Redis 的保留时长，默认 604800 秒（7 天），范围 60~2592000 |
 | `WX_MINIAPP_APPID` / `WX_MINIAPP_SECRET` | 否 | 不填**不影响启动**；打微信登录会得到"服务端未配置微信凭据"的明确 503 |
 | `PAGE_SIZE_*` / `ORDER_PAY_TIMEOUT_MINUTES` / `MP_USER_AUTO_CREATE` | 否 | 业务阈值，都能在 `.env` 里调 |
 
 微信支付凭据只配置在 Java `tj-pay`。BFF 不持有 `WXPAY_API_KEY` 或商户证书。
+
+### 多副本一致性（Redis）
+
+限流计数、委托令牌缓存、HTTP 指标都走同一套共享存储抽象：
+
+| 数据 | Redis 键 | TTL | 未配置 Redis 时 |
+|:--|:--|:--|:--|
+| 限流固定窗口 | `mp:rl:<档位>:<窗口秒>:<维度>:<主体>` | 窗口长度（60s / 3600s） | 进程内存，仅单进程有效 |
+| 委托令牌缓存 | `mp:gw:token:<DPoP jkt>:<userId>` | token 剩余寿命 - 30s | 进程内存 + 每个副本各自签名 |
+| 指标总数 | `mp:metrics:http:requests:total` | `METRICS_RETENTION_SECONDS`（每次自增续期） | 进程内存 |
+| 指标分状态 | `mp:metrics:http:responses:<2xx|3xx|4xx|5xx>` | 同上 | 进程内存 |
+
+- **限流**：配了 Redis 但连接未就绪时**不会**退回内存（否则"每 IP 10 次/分"会静默放大成"每 worker 10 次/分"），按 `RATE_LIMIT_FAIL_MODE` 503 或放行。
+- **令牌缓存 / 指标**：Redis 单次操作失败会退回进程内存并打一次 warn；恢复后自动切回。多副本必须配置 `GATEWAY_DPOP_PRIVATE_KEY_PATH` 为同一把私钥，否则令牌的 `cnf.jkt` 不同，缓存键天然隔离（安全但无法共享）。
+- 详细参数与默认值见 [`.env.example`](.env.example) 和 [`docs/multi-replica.md`](docs/multi-replica.md)。
 
 **为什么 `WX_MINIAPP_*` 不是必填**：服务必须能在"还没来得及配凭据"的情况下正常起来，
 并由 `/health` 区分"服务挂了"和"依赖/凭据没配"。把凭据做成必填会导致部署顺序被绑死。

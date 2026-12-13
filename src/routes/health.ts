@@ -14,6 +14,7 @@ import { checkAccountTable } from '../services/auth.service.js';
 import { payReadiness } from '../bff/pay.js';
 import { searchBackend } from '../bff/search.js';
 import { gatewayReadiness } from '../services/gateway.service.js';
+import { gatewayDpopKeySource } from '../services/gateway-token.service.js';
 import { snowflakeIdentity } from '../utils/snowflake.js';
 import { isWxConfigured } from '../config/env.js';
 
@@ -47,6 +48,8 @@ interface HealthReport {
      * 第一个要看的东西（收到 429 的用户报障时，运维需要一个能直接查的入口）。
      */
     rateLimit: ReturnType<typeof describeRateLimit>;
+    /** ephemeral = 每个进程临时 DPoP 密钥（多副本令牌缓存不共享）；shared = 共用挂载私钥 */
+    dpopKey: 'ephemeral' | 'shared';
     /** token TTL（秒）—— 排查"为什么这么快就掉线"时要看它 */
     token: { accessExpireSeconds: number; refreshExpireSeconds: number };
   };
@@ -80,6 +83,7 @@ async function buildReport(): Promise<HealthReport> {
       wxPay: payReadiness(),
       search: searchBackend(),
       rateLimit: describeRateLimit(),
+      dpopKey: gatewayDpopKeySource(),
       token: {
         accessExpireSeconds: env.auth.expireSeconds,
         refreshExpireSeconds: env.auth.refreshExpireSeconds,

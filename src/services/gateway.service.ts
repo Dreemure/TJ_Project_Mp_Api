@@ -5,12 +5,17 @@
  * 查询 tj_course / tj_learning / tj_trade / tj_pay 等业务库。
  *
  * 韧性策略（只影响"调用网关"这一层，不改变各业务接口的语义）：
- *   1. 每次请求都有超时（默认沿用 env.gateway.timeoutMs，兜底 8s）；
- *   2. 只有幂等请求（GET/HEAD）在瞬时失败（网络/超时/5xx）时重试一次；
+ *   1. 每次请求都有超时（`GATEWAY_TIMEOUT_MS`，默认 8s；调用方可按请求覆盖）；
+ *   2. 只有幂等请求（GET/HEAD）在瞬时失败（网络/超时/5xx）时重试，
+ *      次数 `GATEWAY_MAX_RETRIES`，间隔 `GATEWAY_RETRY_DELAY_MS`；
  *   3. 任意请求遇到 401 时，刷新该用户委托令牌后重试一次（仅一次）；
- *   4. 按上游 baseUrl 共享熔断：连续 5 次 5xx/超时后熔断 30s，
- *      半开时只放一个探测请求；
+ *   4. 按上游 baseUrl 共享熔断：连续 `GATEWAY_CIRCUIT_FAILURE_THRESHOLD` 次
+ *      5xx/超时后熔断 `GATEWAY_CIRCUIT_OPEN_MS`，半开时只放一个探测请求；
  *   5. GET 可选缓存（cache.ttlSeconds），回源失败且有过期数据时返回旧值（stale-if-error）。
+ *
+ * ⚠️ 熔断状态仍在**进程内**（每个 worker 一份）：N 个 worker 的实际阈值是
+ * `GATEWAY_CIRCUIT_FAILURE_THRESHOLD × N`。这是刻意的取舍 —— 熔断是"少打下游"
+ * 的近似保护，用 Redis 维护半开状态会引入额外的依赖故障面；需要更严格时调小阈值。
  */
 import { env } from '../config/env.js';
 import { AppError, ErrorCode } from '../utils/errors.js';
@@ -18,7 +23,7 @@ import { fetchWithTimeout, type FetchResult } from '../utils/http.js';
 import { logger } from '../utils/logger.js';
 import { digestCacheKey, getOrSetJsonStale } from './cache.service.js';
 import { buildDpopProof } from './dpop.service.js';
-import { getGatewayTokenAsync, refreshGatewayToken } from './gateway-token.service.js';
+import { getGatewayToken, refreshGatewayToken } from './gateway-token.service.js';
 import type { ApiEnvelope } from '../utils/response.js';
 
 export type GatewayMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'HEAD';
@@ -55,13 +60,7 @@ interface GatewayCall {
   base: string;
 }
 
-/** 连续失败阈值 */
-const CIRCUIT_FAILURE_THRESHOLD = 5;
-const CIRCUIT_OPEN_MS = 30_000;
-const TRANSIENT_RETRY_DELAY_MS = 120;
-const DEFAULT_TIMEOUT_MS = 8_000;
-const DEFAULT_STALE_MIN_SECONDS = 300;
-const MAX_STALE_SECONDS = 7 * 86_400;
+/** 只有幂等请求允许瞬时重试；重试次数/退避/熔断阈值全部来自 env（见 config/env.ts） */
 const IDEMPOTENT_METHODS: ReadonlySet<GatewayMethod> = new Set(['GET', 'HEAD']);
 
 interface BreakerState {
@@ -106,18 +105,18 @@ function resolveTimeout(timeoutMs: number | undefined): number {
   if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0) {
     return Math.ceil(timeoutMs);
   }
-  if (Number.isFinite(env.gateway.timeoutMs) && env.gateway.timeoutMs > 0) {
-    return env.gateway.timeoutMs;
-  }
-  return DEFAULT_TIMEOUT_MS;
+  return env.gateway.timeoutMs;
 }
 
 function normalizeStaleSeconds(staleSeconds: number | undefined, ttlSeconds: number): number {
-  const fallback = Math.max(DEFAULT_STALE_MIN_SECONDS, Math.ceil(ttlSeconds) * 5);
+  const fallback = Math.max(
+    env.gateway.cacheStaleMinSeconds,
+    Math.ceil(ttlSeconds) * 5,
+  );
   const value = staleSeconds !== undefined && Number.isFinite(staleSeconds) && staleSeconds >= 0
     ? Math.ceil(staleSeconds)
     : fallback;
-  return Math.min(value, MAX_STALE_SECONDS);
+  return Math.min(value, env.gateway.cacheStaleMaxSeconds);
 }
 
 function gatewayCacheKey(base: string, userId: string | null, url: string): string {
@@ -156,7 +155,7 @@ function acquireCircuit(base: string): CircuitLease {
   const now = Date.now();
   if (state.openUntil > 0) {
     if (now < state.openUntil) throw circuitOpenError(state.openUntil - now);
-    if (state.probing) throw circuitOpenError(CIRCUIT_OPEN_MS);
+    if (state.probing) throw circuitOpenError(env.gateway.circuitOpenMs);
     state.probing = true;
     return { base, state, probe: true };
   }
@@ -176,12 +175,13 @@ function recordCircuitFailure(lease: CircuitLease): void {
   if (lease.state.openUntil > 0 && !lease.probe) return;
   lease.state.consecutiveFailures += 1;
   lease.state.probing = false;
-  if (lease.probe || lease.state.consecutiveFailures >= CIRCUIT_FAILURE_THRESHOLD) {
-    lease.state.openUntil = Date.now() + CIRCUIT_OPEN_MS;
+  if (lease.probe || lease.state.consecutiveFailures >= env.gateway.circuitFailureThreshold) {
+    lease.state.openUntil = Date.now() + env.gateway.circuitOpenMs;
     logger.warn('Java 网关熔断开启', {
       base: lease.base,
       failures: lease.state.consecutiveFailures,
-      openMs: CIRCUIT_OPEN_MS,
+      threshold: env.gateway.circuitFailureThreshold,
+      openMs: env.gateway.circuitOpenMs,
     });
   }
 }
@@ -208,7 +208,7 @@ async function buildGatewayHeaders(
   if (requestId) headers['x-request-id'] = requestId;
   if (userId) {
     // 走异步单飞版本：并发请求同一用户时只签一次，冷启动也不会同步阻塞事件循环
-    const token = await getGatewayTokenAsync(userId);
+    const token = await getGatewayToken(userId);
     headers.authorization = token;
     // 网关要求任何带令牌的请求都附 DPoP proof，且 proof 的 jkt 必须等于令牌 cnf.jkt
     headers.dpop = buildDpopProof(method, path, token);
@@ -216,10 +216,11 @@ async function buildGatewayHeaders(
   return headers;
 }
 
-/** 一次逻辑调用：内含重试/令牌刷新，最多 3 次尝试。 */
+/** 一次逻辑调用：内含重试/令牌刷新，最多 1（首次）+ maxRetries（瞬时）+ 1（401）次。 */
 async function invokeGateway(call: GatewayCall): Promise<FetchResult> {
   let tokenRefreshed = false;
-  let transientRetried = false;
+  let transientRetries = 0;
+  const maxRetries = Math.max(0, env.gateway.maxRetries);
 
   for (;;) {
     const headers = await buildGatewayHeaders(call.method, call.path, call.userId, call.requestId);
@@ -235,14 +236,16 @@ async function invokeGateway(call: GatewayCall): Promise<FetchResult> {
         action: `调用 Java 网关 ${call.method} ${call.path}`,
       });
     } catch (e) {
-      if (!transientRetried && IDEMPOTENT_METHODS.has(call.method)) {
-        transientRetried = true;
-        logger.warn('Java 网关请求瞬时失败，重试一次', {
+      if (IDEMPOTENT_METHODS.has(call.method) && transientRetries < maxRetries) {
+        transientRetries += 1;
+        logger.warn('Java 网关请求瞬时失败，重试', {
           method: call.method,
           path: call.path,
-          retryInMs: TRANSIENT_RETRY_DELAY_MS,
+          attempt: transientRetries,
+          maxRetries,
+          retryInMs: env.gateway.retryDelayMs,
         });
-        await sleep(TRANSIENT_RETRY_DELAY_MS);
+        if (env.gateway.retryDelayMs > 0) await sleep(env.gateway.retryDelayMs);
         continue;
       }
       throw e;
@@ -259,15 +262,17 @@ async function invokeGateway(call: GatewayCall): Promise<FetchResult> {
       continue;
     }
 
-    if (response.status >= 500 && !transientRetried && IDEMPOTENT_METHODS.has(call.method)) {
-      transientRetried = true;
-      logger.warn('Java 网关返回 5xx，重试一次', {
+    if (response.status >= 500 && IDEMPOTENT_METHODS.has(call.method) && transientRetries < maxRetries) {
+      transientRetries += 1;
+      logger.warn('Java 网关返回 5xx，重试', {
         method: call.method,
         path: call.path,
         status: response.status,
-        retryInMs: TRANSIENT_RETRY_DELAY_MS,
+        attempt: transientRetries,
+        maxRetries,
+        retryInMs: env.gateway.retryDelayMs,
       });
-      await sleep(TRANSIENT_RETRY_DELAY_MS);
+      if (env.gateway.retryDelayMs > 0) await sleep(env.gateway.retryDelayMs);
       continue;
     }
 
@@ -389,7 +394,7 @@ export async function gatewayReadiness(): Promise<{
   const url = `${normalizeBase(env.gateway.baseUrl)}/actuator/health`;
   try {
     const response = await fetchWithTimeout(url, {
-      timeoutMs: 3000,
+      timeoutMs: env.gateway.readinessTimeoutMs,
       action: '检查 Java 网关健康状态',
     });
     return {

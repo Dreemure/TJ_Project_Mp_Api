@@ -79,16 +79,16 @@ export function createApp() {
      *
      * 为什么不放进 routes/**：那是业务路由的聚合点，/metrics 属于运维面，
      * 由 app.ts 直接挂可以避免业务路由反向依赖 middleware/observability。
-     * 指标是**进程内**的（cluster 下每个 worker 各一份），用 worker 标签区分；
-     * 生产环境应在网关/网络层限制访问，不要直接暴露到公网。
+     * 计数在配置 Redis 时跨副本汇总；P95 需要逐请求样本，仍是进程内窗口，
+     * 用 worker 标签区分。生产环境应在网关/网络层限制访问，不要直接暴露到公网。
      */
     .get(
       '/metrics',
-      ({ set }) => {
+      async ({ set }) => {
         set.headers['content-type'] = 'text/plain; version=0.0.4; charset=utf-8';
         return metricsText();
       },
-      { detail: { summary: 'Prometheus 指标（进程内，cluster 下为当前 worker）' } }
+      { detail: { summary: 'Prometheus 指标（配置 Redis 时为多副本汇总，P95 为当前 worker）' } }
     )
     // 兜底：任何路由都没匹配上的请求，由 errorPlugin 的 onError(NOT_FOUND) 统一处理。
     // 这里额外提供一次 GET / 的说明性响应，方便部署后直接浏览器验证"服务起来了"。

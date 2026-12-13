@@ -22,7 +22,7 @@ async function openAnswer(userId: string, body: typeof question.static, signal: 
   try {
     const response = await fetch(env.gateway.baseUrl.replace(/\/+$/, '') + '/aigc/chat', {
       method: 'POST',
-      headers: { authorization: getGatewayToken(userId), 'content-type': 'application/json' },
+      headers: { authorization: await getGatewayToken(userId), 'content-type': 'application/json' },
       body: JSON.stringify(body),
       signal: upstreamSignal,
     });

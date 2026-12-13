@@ -25,11 +25,7 @@ import type { DependencyHealth } from './mysql.js';
 let client: Redis | null = null;
 
 function createClient(): Redis {
-  const redis = new Redis({
-    host: env.redis.host,
-    port: env.redis.port,
-    password: env.redis.password === '' ? undefined : env.redis.password,
-    db: env.redis.db,
+  const common = {
     // 不在构造时立刻连接：让 worker 可以先启动 HTTP 监听，
     // 依赖不可用时服务仍然"活着"（/health 会报 degraded），而不是启动失败
     lazyConnect: true,
@@ -44,14 +40,29 @@ function createClient(): Redis {
     /** 单条命令最多重试 1 次，避免一次 HTTP 请求等满 20 轮重连 */
     maxRetriesPerRequest: 1,
     /** 后台重连退避：200ms 起，最长 3s，避免刷屏与 CPU 空转 */
-    retryStrategy(times) {
+    retryStrategy(times: number) {
       return Math.min(times * 200, 3000);
     },
     reconnectOnError() {
       // 只在只读错误时重连（主从切换场景），其它错误交给上层处理
       return false;
     },
-  });
+  } as const;
+
+  /**
+   * REDIS_URL 优先：云托管 Redis 通常只给一个带密码/TLS 的连接串，
+   * 拆成 host/port/password 反而容易漏 TLS 参数。ioredis 的 URL 形态
+   * 原生支持 `redis://` 与 `rediss://`。
+   */
+  const redis = env.redis.url !== ''
+    ? new Redis(env.redis.url, common)
+    : new Redis({
+        ...common,
+        host: env.redis.host,
+        port: env.redis.port,
+        password: env.redis.password === '' ? undefined : env.redis.password,
+        db: env.redis.db,
+      });
 
   // 见文件头注释：没有这个监听者，Redis 不可用会直接杀掉进程
   redis.on('error', (err) => {
@@ -59,7 +70,7 @@ function createClient(): Redis {
     // 打到 error 级别会让"容器没启动"这种常见情况淹没真正的业务错误。
     logger.debug('Redis 连接异常', { err: err.message });
   });
-  redis.on('connect', () => logger.info('Redis 已连接', { target: `${env.redis.host}:${env.redis.port}` }));
+  redis.on('connect', () => logger.info('Redis 已连接', { target: redisTarget() }));
   redis.on('end', () => logger.warn('Redis 连接已断开'));
 
   return redis;
@@ -110,6 +121,12 @@ async function logServerVersion(redis: Redis): Promise<void> {
  * 失败**不抛**：Redis 不可用不应阻止服务启动。
  */
 export async function initRedis(): Promise<boolean> {
+  if (!env.redis.configured) {
+    logger.warn('未配置 Redis（REDIS_URL 或 REDIS_HOST/REDIS_PORT），限流/令牌缓存/指标使用进程内存实现', {
+      impact: '仅单进程有效；多副本部署会各自计数，必须配置 Redis',
+    });
+    return false;
+  }
   const redis = getRedis();
   try {
     if (redis.status === 'wait') await redis.connect();
@@ -118,7 +135,7 @@ export async function initRedis(): Promise<boolean> {
     return true;
   } catch (e) {
     logger.warn('Redis 当前不可用，相关功能将降级', {
-      target: `${env.redis.host}:${env.redis.port}`,
+      target: redisTarget(),
       reason: e instanceof Error ? e.message : String(e),
     });
     return false;
@@ -188,5 +205,14 @@ export async function closeRedis(): Promise<void> {
 }
 
 export function redisTarget(): string {
-  return `${env.redis.host}:${env.redis.port}/${env.redis.db}`;
+  if (env.redis.url === '') return `${env.redis.host}:${env.redis.port}/${env.redis.db}`;
+  try {
+    const parsed = new URL(env.redis.url);
+    // 连接串里可能带密码，日志/健康检查里只保留脱敏后的地址
+    if (parsed.password !== '') parsed.password = '***';
+    if (parsed.username !== '') parsed.username = '***';
+    return parsed.toString();
+  } catch {
+    return '(REDIS_URL 已配置，但无法解析)';
+  }
 }
