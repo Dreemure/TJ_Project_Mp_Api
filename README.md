@@ -333,6 +333,3 @@ Copyright (c) 2026 TJ Project contributors
 
 本项目最初用于学习与技术研究，部分业务场景复刻自黑马程序员「天机学堂」课程项目；第三方依赖、课程素材与商标仍归各自权利人所有。
 
-## 安全
-
-漏洞报告方式与支持版本见 [SECURITY.md](SECURITY.md)。
