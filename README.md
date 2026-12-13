@@ -16,7 +16,7 @@ Java 的业务表。
 
 ## 一、启动与验证
 
-BFF 随后端的 [Kubernetes 部署](../TJ_Project_Api/docs/kubernetes-deployment.md) 启动。集群的 Job 自动创建 `mp_account` 表，配置由 `mp-api-config` 和 `mp-api-secret` 提供。访问 BFF 时先转发端口：
+BFF 随后端的 [Kubernetes 部署](../TJ_Project_Api/docs/deployment/kubernetes.md) 启动。集群的 Job 自动创建 `mp_account` 表，配置由 `mp-api-config` 和 `mp-api-secret` 提供。访问 BFF 时先转发端口：
 
 ~~~powershell
 kubectl -n tj port-forward svc/tj-mp-api 8080:8080
@@ -302,3 +302,15 @@ node scripts/verify-ratelimit.mjs http://127.0.0.1:8080            # 第 1~3 节
 
 `verify-refresh.mjs` 会写一行 mock `mp_account`（`openid=mock-openid-verify-refresh`）并在结束时删除。
 业务课程/订单/支付数据由 Java 端集成测试负责，BFF 不再直接写这些表。
+
+## 九、许可
+
+本项目采用 [MIT License](LICENSE) 开源。
+
+Copyright (c) 2026 TJ Project contributors
+
+本项目最初用于学习与技术研究，部分业务场景复刻自黑马程序员「天机学堂」课程项目；第三方依赖、课程素材与商标仍归各自权利人所有。
+
+## 安全
+
+漏洞报告方式与支持版本见 [SECURITY.md](SECURITY.md)。
